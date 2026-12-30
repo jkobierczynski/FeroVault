@@ -1,0 +1,384 @@
+# FeroVault design document
+
+Dec 30, 2026 · @Jurgen Kobierczynski
+
+## Summary
+
+FeroVault is a self-hosted web archive that works as a proxy. Pages you mark, or that match a rule, are stored on your server and replayed at their original URL, online or offline. FeroVault is a working name.
+
+It has three parts: a headless Rust server, a browser extension, and a native Rust admin console that manages one or more servers remotely. All parts run on Windows, Linux and macOS. The project stands on its own and is licensed GPL-3.0-or-later.
+
+Five decisions shape the design:
+
+1. **One capture path.** Your browser and the crawler both go through the proxy, so everything is recorded, filtered and stored by the same code.
+2. **Replay at the original URL.** The proxy answers for the real address, so stored pages need no link rewriting.
+3. **Selective decryption.** Only hosts that match a rule are intercepted. All other HTTPS traffic passes through as an untouched tunnel.
+4. **Content-addressed storage.** Each unique file is stored once, which makes disk use measurable and deletion exact. WARC and WACZ are the import and export formats.
+5. **Admin outside the proxy.** The console uses its own port and connection, so a proxy fault never locks you out.
+
+## Goals and non-goals
+
+The first stable release has to do these things:
+
+- Archive a page from the browser with one click, including pages behind a login.
+- Archive automatically by wildcard and criteria, and crawl a site on a schedule.
+- Compare any two captures, or a capture with the live page, on demand or on a timer.
+- Browse the archive with no internet connection, in a normal browser.
+- Show exactly what uses disk space, and enforce limits without surprises.
+- Administer everything remotely from a native GUI, with a command-line tool for scripts.
+
+It will not try to be:
+
+- **A general caching proxy.** It stores what you choose to keep and is not meant to speed up browsing.
+- **A security testing proxy.** It has no request tampering, fuzzing or scanning.
+- **A way around access controls.** It keeps what your own session can already see, and does not defeat paywalls, DRM or CAPTCHAs.
+
+## Architecture
+
+The server is one Rust program that runs as a service and holds all data. The browser and the console can be on any machine that can reach it.
+
+![Diagram: Everything from the web enters through one proxy (FeroVault components and connections)](images/chart-eb90cd6f7aeb8c60.png)
+
++ FeroVault server
+  + Proxy (highlighted) · Applies the archive rules · Records and replays pages
+  + Admin API · HTTPS and WebSocket on a separate port · Device pairing, roles and audit log
+  + Scheduler and crawler · HTTP or headless Chromium · Fetches through the proxy
+  + Comparison · Text, structure and visual · Sends change alerts
+  + Storage · Blobs, capture manifests, SQLite index and full-text search · Quotas, retention and cleanup are enforced here
++ Browser and extension · Pages go through the proxy · Extension calls the admin API
++ Admin console · Native Rust GUI · Manages several servers
++ Command line · Same actions, for scripts · Local access for recovery
++ Internet · Reached only by the proxy
++ Browser and extension → Proxy
++ Browser and extension → Admin API
++ Admin console → Admin API
++ Command line → Admin API
++ Admin API → Scheduler and crawler
++ Admin API → Comparison
++ Scheduler and crawler → Proxy
++ Proxy ↔ Storage
++ Comparison ↔ Storage
++ Proxy ↔ Internet
+
+The crawler has no connection of its own, so a scheduled crawl and a normal visit produce the same kind of capture. The console talks only to the admin API and keeps working when the proxy is stopped.
+
+Headless Chromium runs as a separate, restricted process. It is optional, and a server without it can still archive static sites and pages you visit.
+
+### Platforms and licence
+
+| Part | Windows | Linux | macOS |
+| --- | --- | --- | --- |
+| Server | Windows service | systemd service or container | launchd service |
+| Console and command line | x86\_64 | x86\_64 and arm64 | Apple silicon and Intel |
+| Certificate installation | Windows certificate store | System store and the browser’s own store | Keychain |
+
+Firefox can keep its own certificate store on any system, so the setup wizard checks it separately.
+
+All code is licensed **GPL-3.0-or-later**, including the extension and the API client. Dependencies must have a GPL-compatible licence, and an automated check enforces this on every build.
+
+FeroVault has its own proxy core, certificate handling and release schedule. It shares no crates with other projects.
+
+## Capture and replay
+
+### Proxy modes
+
+Each browser profile picks a mode, and the extension can switch it per tab or per site.
+
+| Mode | Page is in the archive | Page is not in the archive |
+| --- | --- | --- |
+| Live | Fetched live, recorded if a rule matches | Fetched live, recorded if a rule matches |
+| Live with fallback | Live, or the archived copy if the site fails or returns 404 or 410 | Fetched live |
+| Archive first | Served from the archive | Fetched live |
+| Offline | Served from the archive | Shows a “not archived” page with a button to queue it |
+| Time travel | Served as of the date you choose | Shows the nearest capture, if there is one |
+
+Replayed pages must never be mistaken for live ones. The extension shows the capture date in its badge, and the proxy adds a response header with the capture ID.
+
+### Making replay reliable
+
+- **Changing URLs.** Exact match first, then a match that ignores cache-busters and tracking parameters, then per-site rules.
+- **POST and API calls.** Matched on URL plus a hash of the normalised body.
+- **Scripts that use the clock or random numbers.** An optional injected script freezes both to the capture time.
+- **Leaks.** In Offline and Time travel mode, nothing reaches the internet, including WebSockets.
+
+### Browser extension
+
+The extension is a remote control and does not do the archiving itself. Chrome’s Manifest V3 limits blocking request handlers to [policy-installed extensions](https://developer.chrome.com/docs/extensions/reference/api/webRequest), so interception belongs in the proxy.
+
+It offers:
+
+- Archive this page, this page and its links to depth N, this whole site, or the selected links.
+- Mark a page as **watched**, with an interval and an optional region picked by clicking on the page.
+- Create a rule from the current URL, with a preview of what it would match.
+- A timeline of earlier captures, with Compare next to each one.
+- Collection, tags and a note at the moment of saving.
+
+When you mark a page whose host was not being intercepted, the extension adds the host and reloads the page past the browser cache. Without that reload, cached files would never pass through the proxy.
+
+For pages that change after loading, the extension can also upload a snapshot of the page as displayed. It is stored next to the network capture, never instead of it.
+
+### Crawler
+
+The crawler has two engines behind one queue:
+
+- **HTTP engine** for static sites. It is fast and light on memory.
+- **Chromium engine** for JavaScript sites. It drives headless Chromium through the proxy, scrolls the page and waits for network idle.
+
+Rules choose the engine. In automatic mode the HTTP engine runs first, and a page with little text but many scripts is retried in Chromium. The crawler obeys robots.txt by default, limits requests per host, backs off on 429 and 503, and resumes after a restart.
+
+The proxy engine can build on [hudsucker](https://docs.rs/crate/hudsucker/latest), a Rust interception proxy with HTTP/2 and WebSocket support, licensed MIT or Apache-2.0.
+
+## Archive rules
+
+A rule says which URLs it covers, which responses to keep, how to crawl, and how long to keep the result. The console, the extension and the command line all edit the same rules.
+
+```toml
+[[rule]]
+name       = "Vendor advisories"
+collection = "security"
+include    = ["https://*.example.com/advisories/**"]
+exclude    = ["**/login*", "**?*sort=*"]
+
+[rule.criteria]
+content_type = ["text/html", "application/pdf", "image/*"]
+max_size     = "50MB"
+status       = [200]
+language     = ["en", "nl"]
+text_any     = ["CVE-", "firmware"]
+
+[rule.crawl]
+engine    = "auto"
+depth     = 3
+max_pages = 2000
+rate      = "1/s"
+schedule  = "0 3 * * *"
+
+[rule.compare]
+ignore   = [".cookie-banner", "time", "#related"]
+alert_at = "5%"
+
+[rule.retain]
+keep  = "changed-only"
+quota = "10GB"
+```
+
+**Wildcards.** `*` matches within one part of a host or path, `**` matches across parts, and `re:` starts a regular expression. Matching runs on a normalised URL.
+
+**Criteria.** Content type, size, HTTP status, language, link depth, last-modified date, words in the text, and presence of a CSS selector. Language, text and selector criteria apply to pages only. When a page is kept, the images, styles and scripts it needs are kept with it.
+
+**Precedence.** The global never-archive list always wins. After that an exclude beats an include, and among matching rules the one highest in the list applies.
+
+**Dry run.** Every rule can be tested before it is saved. The result lists matching URLs already seen, the rule that decided each one, and an estimated size based on a small sample crawl.
+
+## Comparison
+
+Comparison runs from cheap to expensive and stops as soon as the answer is “no change”.
+
+1. **Conditional request.** If the server confirms the page is unchanged through its ETag or Last-Modified header, nothing is downloaded.
+2. **Hash.** The stored content hash is compared with the new one.
+3. **Text.** Readable text is extracted, ignored regions are removed, and the rest is compared word by word.
+4. **Structure.** Links, headings, forms, scripts and response headers that were added or removed.
+5. **Visual.** Two screenshots at the same window size, with changed areas highlighted.
+
+Steps 4 and 5 run when you open a comparison or when a rule asks for them.
+
+**On demand.** Pick any two captures, or a capture and the live page, from the extension, the console or the command line. Whole sites can be compared too, giving a list of pages added, removed and changed.
+
+**On a timer.** Each watched page or rule has a fixed schedule or an adaptive one. An adaptive schedule checks more often when a page changes often, and less often when it does not, between limits you set.
+
+**Noise control.** Most false alarms come from dates, ads, counters and session tokens. Regions can be ignored by selector or by clicking on them. When the same region changes in several checks in a row, FeroVault suggests ignoring it.
+
+**Alerts.** A change above the threshold can go to the console, email, a webhook, syslog or an RSS feed. An alert contains the text difference and a link to the comparison.
+
+## Storage and disk space
+
+### Layout
+
+- **Blobs.** Response bodies, named by their BLAKE3 hash and compressed with zstd where that helps. Small files are packed together to avoid millions of tiny files.
+- **Manifests.** One record per capture: URLs, headers, times, rule, and the hashes it needs. Manifests are stored as blobs too, so the index can be rebuilt from them.
+- **Index.** SQLite for URLs, captures, rules and jobs, plus a full-text search index.
+
+WARC is the standard archive format, but deleting one page from a WARC file means rewriting the file. Because space management is a core requirement, WARC and its packaged form WACZ are used for import and export only. For export, [Wacksy](https://blogs.bodleian.ox.ac.uk/archivesandmanuscripts/2025/12/17/introducing-wacksy-a-library-for-writing-wacz-collections/) writes WACZ from Rust. Its authors call it experimental, so exports need checking against a second tool.
+
+### Honest size figures
+
+Because files are shared between captures, each item shows two numbers:
+
+- **Total size:** everything the item needs.
+- **Freed if deleted:** only the data that nothing else uses.
+
+The console always shows the second number before you delete.
+
+### Limits
+
+| Control | Scope | What it does |
+| --- | --- | --- |
+| Free-space reserve | Volume | Stops all recording before the disk is full |
+| Quota | Server, collection or rule | Warns at 80%, starts cleanup at 95% |
+| Retention | Collection or rule | Keep all, last N, changed only, or thinning over time |
+| File limit | Rule | Skips files above a size or of a type |
+| Pin | Page or capture | Never removed automatically |
+
+Thinning keeps, for example, every capture for 7 days, one a day for a month, then one a month.
+
+### Cleanup
+
+Cleanup removes failed captures first, then unchanged duplicates, then captures past their retention, then the least recently viewed. The first and latest capture of a page are kept until everything else is gone. If only those and pinned items remain, recording pauses and an alert is sent.
+
+Manual deletions go to a trash area for 7 days by default. Trash counts towards the quota and can be emptied at once.
+
+## Native admin console
+
+The console is a native Rust desktop program built with egui, with no embedded browser. One codebase gives the same interface on Windows, Linux and macOS. It has a menu bar, a tree of servers on the left and one working area. The names and figures below are examples.
+
+![Diagram: The disk space screen shows what each deletion would free (Disk space screen, wireframe with example data)](images/chart-3702f646bf2a5c96.png)
+
+*The text below describes the image above and may be incomplete or inexact.*
+
++ FeroVault Console
++ File Server Archive View Help
++ home-server
++ Disk space
++ Captures
++ Rules · Archive by data freed if deleted
++ Jobs
++ Changes
++ Devices
++ Audit log
++ vps-1
++ Volume, 500 GB · Archive 152 GB · Other files 120 GB · Free 178 GB · Reserve 50 GB
++ Vendor docs · 61 GB
++ Security · 38 GB
++ Astronomy · 29 GB
++ Shared · 15 GB
++ News · 9 GB
++ Collection · Total size · Freed if deleted · Quota · Retention
++ Vendor docs · 76 GB · 61 GB · 100 GB · Keep all
++ Security · 42 GB · 38 GB · 60 GB · Changed only
++ Astronomy · 31 GB · 29 GB · 40 GB · Thinning
++ News (90% of quota) · 18 GB · 9 GB · 20 GB · Last 5 🟡
++ Preview cleanup
++ Set quota
++ Delete
++ Connected to home-server. Recording. 3 jobs running.
+
+| Screen | What you do there |
+| --- | --- |
+| Disk space | See usage by collection, site, type or age. Set quotas, preview a cleanup, delete |
+| Captures | Search, filter, tag, pin, export and open in the browser |
+| Rules | Edit, reorder and dry-run rules |
+| Jobs | Watch, pause, retry and reschedule crawls and checks |
+| Changes | Review detected changes and compare captures side by side |
+| Devices | Pair or revoke browsers and consoles, assign roles |
+| Audit log | See who changed what, and when |
+
+Preview cleanup lists every capture that would go and the space it frees, before anything is removed. Long lists load in pages from the server, so an archive with millions of captures stays responsive over a slow link.
+
+The interface is separate from the API client, which is its own crate shared with the command-line tool.
+
+## Remote administration and security
+
+An intercepting proxy that stores browsing data is a high-value target, so the defaults are strict.
+
+### Remote access
+
+- **Separate ports.** Proxy and admin API listen separately. Both bind to localhost until you change them.
+- **One API.** The console, extension and command line all use the same versioned HTTPS API, with a WebSocket for live events.
+- **Pairing.** A new console or browser is approved with a one-time code and then uses its own key. Each device can be revoked separately.
+- **Roles.** Viewer, archiver and administrator. The extension gets archiver rights and cannot delete or change limits.
+- **Audit log.** Every administrative action, with device and time.
+- **Recovery.** Local command-line access on the server always works, even if every paired device is lost.
+
+For a server on the public internet, reach both ports through WireGuard or another VPN. The proxy refuses to listen on a public address without authentication, because an open proxy is found and abused quickly.
+
+### Interception
+
+- The certificate authority is generated on the server at installation, and its private key never leaves that server.
+- Hosts that match no rule are not decrypted.
+- A never-intercept list always wins. It ships with suggested categories such as banking, health and identity providers.
+- The proxy checks upstream certificates strictly. A certificate error is shown to you and never hidden behind the proxy’s own certificate.
+- A setup wizard installs the certificate, and the uninstaller removes it.
+
+### Stored data
+
+- Cookies, authorization headers and password fields are removed before storage.
+- Crawling behind a login uses a separate, encrypted session per site. It is never written to an export.
+- Pages captured while logged in are marked private and left out of exports and sharing unless you include them.
+- Blobs and index can be encrypted at rest, with the key kept outside the data folder.
+- Archived pages are untrusted. Previews in the console are images or plain text, never live HTML.
+- The crawler refuses private network addresses unless a rule allows them, so a hostile page cannot use it to reach your internal systems.
+
+## Additional features
+
+The first four add the most for the least work, because the core design already holds the data they need.
+
+| Feature | What it gives you | Phase |
+| --- | --- | --- |
+| Full-text search | Find any page you saved by its content, including text in PDFs | 2 |
+| Dead-link rescue | A page that has disappeared opens from the archive automatically | 2 |
+| Instant save | A short rolling buffer of intercepted pages, so you can keep one after you have seen it | 2 |
+| Bookmark import | Archive all existing bookmarks and report which are already dead | 2 |
+| Travel pack | Sync chosen collections to a laptop that runs its own small server | 3 |
+| Air-gap bundles | Signed exports with a file list and hashes, for isolated or OT networks | 3 |
+| Feed and sitemap watching | New pages are archived when a site announces them, without a full crawl | 3 |
+| Highlights and notes | Annotations tied to a capture, so they survive changes to the page | 3 |
+| Proof of capture | Hash and trusted timestamp showing a page existed in this form on a date | 3 |
+| AI access | A read-only MCP server so an assistant can search and cite your archive | 3 |
+| Metrics | Prometheus endpoint for queue, errors, disk use and growth forecast | 3 |
+| Replication | A second server keeps a full copy, with integrity checks and repair | 4 |
+| Media capture | Hand video pages to an external downloader such as yt-dlp | 4 |
+| Site scripts | Sandboxed WebAssembly plugins for sites that need special handling | 4 |
+
+Air-gap bundles are the most distinctive. Vendor manuals, advisories and firmware notes could be collected on a connected server, reviewed, signed, and carried to a network with no internet access.
+
+## Roadmap
+
+Each phase ends with a test that has to pass, shown under its diamond. No dates are set.
+
+![Diagram: Phase 2 is the first stable release (Four phases and the test that ends each one)](images/chart-7e60a392fa3cee72.png)
+
+*The text below describes the image above and may be incomplete or inexact.*
+
++ 1\. Core
+  + Proxy and replay
+  + Storage and index
+  + Free-space reserve
+  + API and command line
+  + Basic extension
++ A marked page opens with the network off · Scheduled crawls run and the disk reserve holds · A bundle verifies on an isolated machine
++ 2\. Daily use (highlighted)
+  + Rules and crawler
+  + Comparison, alerts
+  + Native console
+  + Quotas and cleanup
+  + Search, link rescue
+  + Bookmark import
++ 3\. On the move
+  + Travel pack
+  + Air-gap bundles
+  + Feeds and notes
+  + Proof of capture
+  + Metrics, AI access
++ 4\. Extensible · Replication · Media capture · Site scripts
++ A lost server is rebuilt from its copy
++ 1\. Core → 2. Daily use
++ 2\. Daily use → 3. On the move
++ 3\. On the move → 4. Extensible
+
+Phase 1 should start with replay, because that is the hardest part. Archive and replay about 20 varied sites with a throwaway prototype before building the console.
+
+## Risks and open decision
+
+### Risks
+
+| Risk | Effect | Response |
+| --- | --- | --- |
+| Some sites replay badly | Broken pages offline | Keep a fixed set of test sites and run it on every release |
+| Bot protection rejects the proxy or crawler | Pages cannot be captured | Bypass the host and store the page snapshot from the extension |
+| Certificate authority key is stolen | Attacker can impersonate sites to your browser | Per-server key, encrypted storage, easy replacement |
+| Index is damaged | Archive looks empty | Rebuild it from the manifests, and test that in every release |
+| Copyright and personal data | Sharing an archive may not be allowed | Private by default, and exports are a deliberate step |
+
+### Open decision
+
+**Name.** A quick web search found no software called FeroVault. Check crates.io, GitHub and trademark registers before using it.
