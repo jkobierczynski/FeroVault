@@ -85,6 +85,10 @@ The spike is meant to be thrown away. Its value is in the findings: which
 matching rules are really needed, how HTTP/2 and WebSockets behave, and
 which sites cannot work.
 
+Status: 0a and 0b are done. The spike's results are in
+[spike-0b-findings.md](spike-0b-findings.md). The changes they caused are
+built into steps 1e, 1f, 2a and 2c below.
+
 ### Phase 1: core
 
 Exit test from the design: a marked page opens with the network off.
@@ -95,8 +99,9 @@ Exit test from the design: a marked page opens with the network off.
 | 1b | S | `store`: rebuild index from manifests; mark-and-sweep GC; pack compaction | A deleted index is rebuilt to the same state; freed bytes match the "freed if deleted" figure |
 | 1c | S | `urlnorm`: normalisation, wildcards (`*`, `**`, `re:`), tracking and cache-buster parameter lists | Table-driven tests plus a fuzz target |
 | 1d | M | `ca`: CA generation at install, encrypted key at rest, leaf cache, certificate-store install and remove on Windows, Linux (system store and NSS), macOS Keychain, Firefox check | Browser on each OS trusts a leaf; uninstall removes the CA |
-| 1e | L | `proxy`: hudsucker integration; intercept only listed hosts, tunnel the rest untouched; never-intercept list; strict upstream verification with errors shown to the user; record exchanges to `store`; strip cookies, authorization headers and password fields | Local test sites: listed host is recorded, unlisted host is a raw tunnel (verified by certificate), upstream cert error is shown |
-| 1f | L | `proxy`: replay matcher (exact, normalised, per-site), POST body hash, `X-FeroVault-Capture` header, the five modes, offline leak blocking including WebSockets and DNS-free operation | E2E: page recorded, network namespace cut, page and sub-resources replay; no outbound connections in offline mode |
+| 1e0 | S | hudsucker patch: a hook that lets the handler refuse a `CONNECT` tunnel for a protocol other than HTTP or TLS, offered upstream and carried as a patch (`[patch.crates-io]`) until released | Test: offline, a non-TLS protocol after `CONNECT` never reaches a local listener |
+| 1e | L | `proxy`: hudsucker integration; intercept only listed hosts, tunnel the rest untouched; never-intercept list; strict upstream verification with errors shown to the user; **streaming** recorder (tee to the browser and the store); record exchanges to `store`; strip cookies, authorization headers and password fields; default tracker list never archived; challenge-page detection marks captures failed | Local test sites: listed host is recorded, unlisted host is a raw tunnel (verified by certificate), upstream cert error is shown; a slow event stream reaches the browser unbuffered; a fixture challenge page is marked failed |
+| 1f | L | `proxy`: replay matcher with the tiers from DESIGN.md (exact, normalised including POST body, per-site, image variants, empty answers), tier recorded per response, Range requests from full resources, clock freezing (per-site switch, off on challenge pages, CSP hash), `X-FeroVault-Capture` header, the five modes, offline leak blocking including WebSockets, other tunnelled protocols and DNS-free operation | E2E: page recorded, network namespace cut, page and sub-resources replay, also at a different device pixel ratio; no outbound connections in offline mode |
 | 1g | S | Free-space reserve: recording stops before the disk is full, with an alert | Test with a small loop-mounted or quota-limited volume |
 | 1h | M | `api` + `server`: admin API on its own port, localhost-only by default; service install (systemd, launchd, Windows service); config file | Server runs as a service on all 3 OSes; proxy can be stopped while the API stays up |
 | 1i | M | Pairing and roles: one-time code, per-device key (mTLS client certificate from a separate admin CA), viewer/archiver/admin, audit log, revocation | Revoked device is refused; extension role cannot delete |
@@ -110,9 +115,9 @@ Exit test: scheduled crawls run and the disk reserve holds.
 
 | Step | Size | Work | Done when |
 | --- | --- | --- | --- |
-| 2a | M | `rules`: TOML schema from the design, precedence, criteria, retention, quota, dry run with sample crawl | Dry run lists matches and the deciding rule |
+| 2a | M | `rules`: TOML schema from the design, precedence, criteria, retention, quota, per-site replay settings (matching rules, clock freezing), dry run with sample crawl | Dry run lists matches and the deciding rule |
 | 2b | M | `crawler` HTTP engine: queue in SQLite, depth/max pages, robots.txt, per-host rate limit, 429/503 back-off, resume after restart; fetches through the proxy | Crawl of a local test site is resumable and polite |
-| 2c | M | `crawler` Chromium engine (optional, restricted process), scroll and network-idle, automatic engine selection | JS test site captured by Chromium, static one by HTTP |
+| 2c | M | `crawler` Chromium engine (optional, restricted process), scroll and network-idle, automatic engine selection, recording at device pixel ratio 2, per-site consent cookie or dismiss step | JS test site captured by Chromium, static one by HTTP; a fixture consent dialog is not in the capture |
 | 2d | S | Scheduler: cron and adaptive intervals | Jobs run on time across restarts |
 | 2e | M | `compare` steps 1 to 3 (conditional request, hash, text with ignored regions), noise suggestions | Fixture pairs give expected diffs |
 | 2f | M | `compare` steps 4 and 5 (structure, visual with highlighted areas), whole-site comparison | Visual diff on fixed-size screenshots |
@@ -172,12 +177,18 @@ Phases 3 and 4 get detailed steps when phase 2 is close to done.
    minus two releases. Targets as in the design's platform table.
 6. **Name.** Check crates.io, GitHub and trademark registers, as the design
    says, before the first release.
+7. **hudsucker leak (from 0b).** Proposal: open an upstream issue and pull
+   request for a hook to refuse unknown tunnelled protocols, and carry our
+   own patch meanwhile (step 1e0). The alternative is a maintained fork.
+   The agent has no GitHub token, so the upstream issue has to be opened by
+   the maintainer; a draft is in the 0c pull request description.
 
 ## 6. Replay test corpus
 
 The design asks for about 20 varied sites. The corpus is a fixed list kept
-in `tests/corpus.toml`. It is run by hand and before each release. Proposed
-categories, with two or three sites each:
+in `tests/corpus.toml`. It is run by hand and before each release. The
+spike's list in `spike/corpus.json` is the starting point. Categories, with
+two or three sites each:
 
 - static documentation sites
 - a news site with ads and consent banners
@@ -192,12 +203,22 @@ categories, with two or three sites each:
   fallback
 
 Each run records a pass/fail per site, with screenshots, so that replay
-quality can be followed between releases.
+quality can be followed between releases. Following the spike, each run
+also replays on a second screen size at 2×, and with the browser clock
+moved ahead, because those found problems that an immediate replay did not.
+
+Not yet covered: a page behind a login (needs a test account), Firefox, and
+service workers.
 
 ## 7. Development environment notes
 
-- The VPS has Rust 1.100 and Node; Chromium and Firefox still have to be
-  installed for the Chromium engine and the end-to-end browser tests.
-- Network-cut tests use a Linux network namespace in CI. On Windows and macOS
-  they fall back to blocking at the proxy, which tests less.
+- The VPS has Rust 1.100. Without sudo, Node 22 and Playwright's Chromium
+  headless shell are installed under the user's home, with the missing
+  system libraries unpacked from Ubuntu packages. Firefox is not installed
+  yet.
+- Network-cut tests use a Linux network namespace in CI. The VPS does not
+  allow unprivileged namespaces, so there the spike's approach is used
+  instead: the browser cannot resolve names and the proxy never forwards.
+  On Windows and macOS the tests fall back to blocking at the proxy, which
+  tests less.
 - Console tests run under Xvfb on Linux.

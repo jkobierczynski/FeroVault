@@ -217,6 +217,8 @@ is only known after the `CONNECT` has been accepted.
 
 ## Proposed changes for step 0c
 
+Step 0c built these into [DESIGN.md](DESIGN.md) and [PLAN.md](PLAN.md). Where the two differ, DESIGN.md is authoritative. In particular, the empty answers for beacons became the last matching tier rather than the second.
+
 Each item names the plan step it affects.
 
 1. **Matching order** (1f): exact, then the beacon answers from finding 1,
