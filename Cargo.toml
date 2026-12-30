@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/store", "crates/urlnorm", "crates/rules", "crates/proxy", "crates/ca", "crates/crawler", "crates/compare", "crates/api", "crates/client", "crates/server", "crates/cli", "crates/console"]
+exclude = ["spike", "fuzz"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+# Latest stable minus two releases (docs/PLAN.md, section 5, question 5).
+rust-version = "1.98"
+license = "GPL-3.0-or-later"
+authors = ["Jurgen Kobierczynski"]
+repository = "https://github.com/jkobierczynski/FeroVault"
+
+[workspace.lints.rust]
+# Unsafe needs a local #[allow(unsafe_code)] plus a written justification.
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
