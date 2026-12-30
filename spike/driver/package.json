@@ -1,0 +1,14 @@
+{
+  "name": "fv-spike-driver",
+  "version": "0.0.0",
+  "description": "FeroVault replay spike driver (throwaway)",
+  "main": "run.js",
+  "scripts": {},
+  "license": "GPL-3.0-or-later",
+  "dependencies": {
+    "pixelmatch": "^8.0.0",
+    "playwright": "^1.66.1",
+    "pngjs": "^7.0.0"
+  },
+  "private": true
+}
