@@ -1,0 +1,22 @@
+[
+  {"id": "rust-book", "cat": "static docs", "url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html"},
+  {"id": "python-docs", "cat": "static docs", "url": "https://docs.python.org/3/library/asyncio.html"},
+  {"id": "mdn", "cat": "static docs", "url": "https://developer.mozilla.org/en-US/docs/Web/HTTP"},
+  {"id": "wikipedia", "cat": "static docs", "url": "https://en.wikipedia.org/wiki/Web_archiving"},
+  {"id": "apod", "cat": "images", "url": "https://apod.nasa.gov/apod/astropix.html"},
+  {"id": "bbc", "cat": "news, ads, consent", "url": "https://www.bbc.com/news"},
+  {"id": "guardian", "cat": "news, ads, consent", "url": "https://www.theguardian.com/international"},
+  {"id": "nos", "cat": "news, ads, consent", "url": "https://nos.nl/"},
+  {"id": "crates-io", "cat": "SPA with API", "url": "https://crates.io/crates/hudsucker"},
+  {"id": "github", "cat": "SPA with API", "url": "https://github.com/jkobierczynski/FeroVault"},
+  {"id": "osm", "cat": "SPA, map tiles", "url": "https://www.openstreetmap.org/#map=13/51.0500/3.7200"},
+  {"id": "devto", "cat": "infinite scroll", "url": "https://dev.to/"},
+  {"id": "smashing", "cat": "fonts, srcset, lazy images", "url": "https://www.smashingmagazine.com/"},
+  {"id": "nvd", "cat": "vendor advisory", "url": "https://nvd.nist.gov/vuln/detail/CVE-2024-3094"},
+  {"id": "cisa", "cat": "vendor advisory", "url": "https://www.cisa.gov/news-events/cybersecurity-advisories"},
+  {"id": "arxiv", "cat": "PDF", "url": "https://arxiv.org/abs/1706.03762", "fetch": ["https://arxiv.org/pdf/1706.03762"]},
+  {"id": "hn", "cat": "static, simple", "url": "https://news.ycombinator.com/"},
+  {"id": "blitzortung", "cat": "WebSocket", "url": "https://map.blitzortung.org/"},
+  {"id": "stackoverflow", "cat": "bot protection", "url": "https://stackoverflow.com/questions"},
+  {"id": "medium", "cat": "bot protection", "url": "https://medium.com/"}
+]

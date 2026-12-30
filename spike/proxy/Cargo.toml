@@ -1,0 +1,21 @@
+# Throwaway replay spike (docs/PLAN.md step 0b). Not part of the workspace
+# and not built by CI. Delete once its findings are in docs/DESIGN.md.
+[package]
+name = "fv-spike"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+hudsucker = { version = "0.25", default-features = false, features = ["decoder", "http2", "rcgen-ca", "rustls-client"] }
+tokio = { version = "1", features = ["full"] }
+http-body-util = "0.1"
+bytes = "1"
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+tracing-subscriber = "0.3"
+
+[workspace]
