@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+on:
+  push:
+    branches: [main, "hermes/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux x86_64 and arm64, macOS (Apple silicon), Windows x86_64:
+        # the platform table in docs/DESIGN.md.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: SPDX headers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          missing=$(git ls-files '*.rs' '*.ts' '*.js' | while read -r f; do
+            head -n 3 "$f" | grep -q 'SPDX-License-Identifier: GPL-3.0-or-later' || echo "$f"
+          done)
+          if [ -n "$missing" ]; then
+            echo "::error title=Missing SPDX header::$(echo $missing)"
+            exit 1
+          fi
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: build
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo build --workspace --all-targets --locked --message-format=short 2>&1 | tee build.log; then
+            msg=$(grep -E '(error|warning)' build.log | head -n 60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=build failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
+
+      - name: clippy
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo clippy --workspace --all-targets --locked --message-format=short -- -D warnings 2>&1 | tee clippy.log; then
+            msg=$(grep -E '(error|warning)' clippy.log | head -n 60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=clippy failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
+
+      - name: test
+        shell: bash
+        # A hung test must not hold the job for its full hour.
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          if ! cargo test --workspace --locked 2>&1 | tee test.log; then
+            # Logs need a token to read; surface the failure as an annotation.
+            msg=$(sed -n '/^failures:/,$p' test.log | grep -vE '^\s*$' | head -n 300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            [ -n "$msg" ] || msg=$(tail -n 100 test.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=cargo test failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
+
+  # Licences, sources, bans and advisories do not depend on the runner OS.
+  supply-chain:
+    name: deny and audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: deny
+        run: cargo deny --locked check
+
+      - name: audit
+        run: cargo audit --deny warnings
+
+  # The workspace must keep building with the minimum supported Rust
+  # version (rust-version in Cargo.toml).
+  msrv:
+    name: msrv
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: read rust-version
+        id: msrv
+        shell: bash
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: build
+        run: cargo build --workspace --all-targets --locked

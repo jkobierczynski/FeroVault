@@ -1,0 +1,5 @@
+/target
+/spike/target
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts

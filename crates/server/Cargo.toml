@@ -1,0 +1,13 @@
+[package]
+name = "ferovault-server"
+description = "The FeroVault server: proxy, admin API and scheduler, run as a service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
