@@ -219,11 +219,16 @@ async fn site_rules_ignore_session_params_and_json_keys() {
             ("/q", Resp2::new("application/json", "{}")),
         ],
         |c| {
-            c.sites = vec![SiteRule {
-                ignore_params: vec!["sid".into()],
-                ignore_json_keys: vec!["ts".into(), "rid".into()],
-                ..SiteRule::new(Pattern::parse("localhost:*").unwrap())
-            }]
+            c.rules = rule_set(
+                r#"
+[[rule]]
+name = "local"
+include = ["localhost:*"]
+[rule.replay]
+ignore_params = ["sid"]
+ignore_json_keys = ["ts", "rid"]
+"#,
+            )
         },
     )
     .await;
@@ -634,7 +639,7 @@ async fn a_restarted_proxy_replays_what_is_in_the_store() {
     let interception = ca("interception");
     let leaves = Arc::new(LeafCache::new(interception.clone(), LeafOptions::default()).unwrap());
     let cfg = ProxyConfig {
-        record: vec![Pattern::parse("localhost:*").unwrap()],
+        rules: archive(&["localhost:*"]),
         upstream: Upstream::Roots(vec![public.cert().der().clone()]),
         trackers: Trackers::none(),
         ..Default::default()

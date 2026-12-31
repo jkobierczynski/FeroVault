@@ -16,6 +16,7 @@ workspace = true
 brotli = "8"
 bytes = "1"
 ferovault-ca = { path = "../ca" }
+ferovault-rules = { path = "../rules" }
 ferovault-store = { path = "../store" }
 ferovault-urlnorm = { path = "../urlnorm" }
 flate2 = "1"

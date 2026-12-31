@@ -102,7 +102,7 @@ A throwaway prototype recorded 20 varied sites and replayed them with the networ
 
 1. **Exact:** method, URL and a hash of the body. In the prototype this answered all page content.
 2. **Normalised:** cache-busters and tracking parameters are ignored and the query is sorted. For POST and API calls, the body is normalised too before hashing.
-3. **Per-site rules:** for sites that need more, for example removing a session parameter, or timestamps and request IDs from a JSON body.
+3. **Per-site rules:** for sites that need more, for example removing a session parameter, or timestamps and request IDs from a JSON body. They are the `[rule.replay]` settings of the rule that archives the URL.
 4. **Image variants:** a missing image is served from a recorded one on the same host whose URL differs only in numbers, picking the closest size at or above the one asked for. Without this, a screen with another size or pixel density asks for `srcset` variants that were never recorded.
 5. **Empty answers:** offline, an unmatched POST, `sendBeacon` call or CORS preflight gets `204 No Content` or a permissive preflight answer. In the prototype these were nearly all analytics and telemetry, which carry a fresh ID on every call and never match. Serving them a stored answer to a different call would be wrong, and an error would only add noise.
 
@@ -207,13 +207,15 @@ quota = "10GB"
 
 **Wildcards.** `*` matches within one part of a host or path, `**` matches across parts, and `re:` starts a regular expression. Matching runs on a normalised URL. A pattern without a scheme matches http and https, a pattern without a path covers the whole site, and a pattern without a query ignores the query. A pattern can start with `**` to match any host, as in the exclude list above. The full syntax is in the `urlnorm` crate.
 
-**Criteria.** Content type, size, HTTP status, language, link depth, last-modified date, words in the text, and presence of a CSS selector. Language, text and selector criteria apply to pages only. When a page is kept, the images, styles and scripts it needs are kept with it.
+**Criteria.** Content type, size, HTTP status, language, link depth, last-modified date, words in the text, and presence of a CSS selector. Language, text and selector criteria apply to pages only. When a page is kept, the images, styles and scripts it needs are kept with it; only the size limit applies to them. A file above `max_size` is kept without its body, with a note. A page that fails a criterion is not written, and neither are its files. Something unknown, such as a missing language tag or `Last-Modified` header, passes: keeping too much is better than losing a page.
 
 **Trackers.** Known analytics and advertising hosts are never archived by default. They take space, and offline they only need the empty answer described under replay.
 
-**Precedence.** The global never-archive list always wins. After that an exclude beats an include, and among matching rules the one highest in the list applies.
+**Precedence.** The global never-archive list always wins. After that the rules are asked from the top, and the first rule whose include matches decides. If that rule's exclude also matches, the URL is not archived and lower rules are not asked: an exclude beats an include.
 
-**Dry run.** Every rule can be tested before it is saved. The result lists matching URLs already seen, the rule that decided each one, and an estimated size based on a small sample crawl.
+**Dry run.** Every rule can be tested before it is saved. The result lists matching URLs already seen, the rule that decided each one, and an estimated size based on a small sample crawl. The sample starts at the rule's `crawl.start` URLs, follows links the rule would archive up to its depth, and multiplies the bytes kept per page by `max_pages`. `ferovault rules dry-run` runs it against a store.
+
+**Rule file.** Besides `[[rule]]`, a file has `never_archive`, a server `quota`, and `[[collection]]` entries with their own `quota` and `retain`. Unknown keys are refused, so a typo is an error, and all problems are listed at once. Sizes use KB, MB and GB (powers of 1000) or KiB, MiB and GiB (powers of 1024). Retention is `keep = "all"`, `"changed-only"`, `"last"` (with `last = N`) or `"thinning"` (with steps, or the default above). The `crawl`, `compare` and `retain` settings are checked when the file is loaded and used by their own steps.
 
 ## Comparison
 

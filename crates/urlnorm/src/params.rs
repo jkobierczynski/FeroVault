@@ -16,8 +16,8 @@ pub enum ParamKind {
 
 /// Parameter names left out of the normalised form.
 ///
-/// Names are compared without case. Per-site rules (step 2a) add their own
-/// names on top of [`ParamLists::default`].
+/// Names are compared without case. Per-site rules add their own names on
+/// top of [`ParamLists::default`], with `ignore_params` in `[rule.replay]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParamLists {
     tracking_prefixes: BTreeSet<String>,

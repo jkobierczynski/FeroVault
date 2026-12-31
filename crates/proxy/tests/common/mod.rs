@@ -13,7 +13,8 @@ pub use std::sync::{Arc, Mutex};
 pub use std::time::{Duration, Instant};
 
 pub use ferovault_ca::{Authority, LeafCache, LeafOptions};
-pub use ferovault_proxy::{Mode, ProxyConfig, RunningProxy, SiteRule, Trackers, Upstream};
+pub use ferovault_proxy::rules::RuleSet;
+pub use ferovault_proxy::{Mode, ProxyConfig, RunningProxy, Trackers, Upstream};
 pub use ferovault_store::Store;
 pub use ferovault_urlnorm::Pattern;
 pub use rustls::pki_types::ServerName;
@@ -23,6 +24,20 @@ pub use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// Rules from TOML text.
+pub fn rule_set(toml: &str) -> Arc<RuleSet> {
+    Arc::new(RuleSet::parse(toml).unwrap_or_else(|e| panic!("{e}")))
+}
+
+/// One rule that archives these patterns.
+pub fn archive(include: &[&str]) -> Arc<RuleSet> {
+    let list: Vec<String> = include.iter().map(|p| format!("{p:?}")).collect();
+    rule_set(&format!(
+        "[[rule]]\nname = \"test\"\ninclude = [{}]\n",
+        list.join(", ")
+    ))
 }
 
 pub fn ca(label: &str) -> Arc<Authority> {
@@ -383,7 +398,7 @@ pub async fn setup(public: &Authority, edit: impl FnOnce(&mut ProxyConfig)) -> S
     let interception = ca("interception");
     let leaves = Arc::new(LeafCache::new(interception.clone(), LeafOptions::default()).unwrap());
     let mut cfg = ProxyConfig {
-        record: vec![Pattern::parse("localhost:*").unwrap()],
+        rules: archive(&["localhost:*"]),
         upstream: Upstream::Roots(vec![public.cert().der().clone()]),
         trackers: Trackers::none(),
         page_idle: Duration::from_secs(60),

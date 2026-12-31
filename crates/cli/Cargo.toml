@@ -11,3 +11,10 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+ferovault-rules = { path = "../rules" }
+ferovault-store = { path = "../store" }
+
+[dev-dependencies]
+tempfile = "3"

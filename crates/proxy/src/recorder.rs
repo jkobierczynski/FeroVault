@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 use ferovault_store::{CaptureId, Exchange, Header, Manifest, Store};
 use tokio::sync::Notify;
 
+use ferovault_rules::{Facts, Role, RuleId, RuleSet, Verdict};
+
+use crate::challenge;
 use crate::tee::{Copied, Kept};
 
 /// One finished exchange, already stripped.
@@ -53,6 +56,8 @@ pub struct Recorded {
     pub logged_in: bool,
     /// The response is a challenge or block page.
     pub challenge: Option<&'static str>,
+    /// The rule that archives its URL.
+    pub rule: RuleId,
 }
 
 struct Page {
@@ -76,6 +81,7 @@ pub type OnWritten = Arc<dyn Fn(&Store, CaptureId) + Send + Sync>;
 /// Collects exchanges and writes captures.
 pub struct Recorder {
     store: Store,
+    rules: Arc<RuleSet>,
     on_written: Option<OnWritten>,
     idle: Duration,
     state: Mutex<State>,
@@ -83,13 +89,20 @@ pub struct Recorder {
     idle_notify: Notify,
     written: AtomicU64,
     errors: AtomicU64,
+    rejected: AtomicU64,
 }
 
 impl Recorder {
     /// A recorder writing to `store`.
-    pub fn new(store: Store, idle: Duration, on_written: Option<OnWritten>) -> Arc<Self> {
+    pub fn new(
+        store: Store,
+        rules: Arc<RuleSet>,
+        idle: Duration,
+        on_written: Option<OnWritten>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
+            rules,
             on_written,
             idle,
             state: Mutex::new(State::default()),
@@ -97,6 +110,7 @@ impl Recorder {
             idle_notify: Notify::new(),
             written: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
         })
     }
 
@@ -158,6 +172,11 @@ impl Recorder {
         self.errors.load(Ordering::SeqCst)
     }
 
+    /// Pages not written because their rule's criteria do not keep them.
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(Ordering::SeqCst)
+    }
+
     /// Write pages idle for the configured time.
     pub async fn write_idle(&self) {
         let due = self.take(|p| p.last.elapsed() >= self.idle);
@@ -205,16 +224,20 @@ impl Recorder {
             let store = self.store.clone();
             let url = p.page_url.clone();
             let hook = self.on_written.clone();
+            let rules = self.rules.clone();
             let job = move || {
-                let id = commit(&store, p)?;
-                if let Some(h) = hook {
+                let id = commit(&store, &rules, p)?;
+                if let (Some(h), Some(id)) = (hook, id) {
                     h(&store, id);
                 }
-                Ok::<_, ferovault_store::Error>(())
+                Ok::<_, ferovault_store::Error>(id.is_some())
             };
             match tokio::task::spawn_blocking(job).await {
-                Ok(Ok(())) => {
+                Ok(Ok(true)) => {
                     self.written.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(Ok(false)) => {
+                    self.rejected.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(Err(e)) => {
                     self.errors.fetch_add(1, Ordering::SeqCst);
@@ -229,26 +252,125 @@ impl Recorder {
     }
 }
 
-fn commit(store: &Store, mut p: Page) -> ferovault_store::Result<CaptureId> {
+/// The value of a stored response header.
+fn header<'a>(e: &'a Recorded, name: &str) -> Option<&'a str> {
+    e.response_headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(name))
+        .and_then(|h| std::str::from_utf8(h.value.as_bytes()).ok())
+}
+
+/// Check an exchange against its rule's criteria.
+fn verdict(rules: &RuleSet, e: &Recorded, role: Role) -> Verdict {
+    let kept = match &e.response_body {
+        Copied::Complete(k) => Some(k),
+        _ => None,
+    };
+    let content_type = header(e, "content-type");
+    let is_html = content_type.is_some_and(|c| {
+        let c = c.to_ascii_lowercase();
+        c.starts_with("text/html") || c.starts_with("application/xhtml")
+    });
+    // The decoded page, for language, text and selector criteria. A
+    // spooled page is checked on its first bytes.
+    let html = match kept {
+        Some(k) if role == Role::Main && e.is_document && is_html => {
+            let enc = header(e, "content-encoding");
+            let decoded = if k.spooled.is_none() {
+                challenge::decode_all(enc, &k.head, PAGE_LIMIT)
+            } else {
+                None
+            }
+            .or_else(|| challenge::decode(enc, &k.head));
+            decoded.map(|d| String::from_utf8_lossy(&d).into_owned())
+        }
+        _ => None,
+    };
+    let facts = Facts {
+        status: e.status,
+        content_type,
+        size: kept.map(Kept::len),
+        last_modified: header(e, "last-modified"),
+        depth: None,
+        page: html.as_deref().map(|html| ferovault_rules::Page {
+            html,
+            content_language: header(e, "content-language"),
+        }),
+    };
+    rules.check(e.rule, &facts, role)
+}
+
+/// Largest page decoded whole for criteria.
+const PAGE_LIMIT: usize = 32 << 20;
+
+/// Write a page capture. None: the deciding rule's criteria do not keep
+/// it.
+fn commit(
+    store: &Store,
+    rules: &RuleSet,
+    mut p: Page,
+) -> ferovault_store::Result<Option<CaptureId>> {
     p.exchanges.sort_by_key(|e| e.started_at);
-    let mut m = Manifest::new(&p.page_url, p.captured_at);
-    m.private = p.exchanges.iter().any(|e| e.logged_in);
-    // The final page decides: a challenge that was then solved is fine.
-    m.failed = p
+    // The final document for the page URL is the page; everything else in
+    // the capture is a file it needs. Without a document, every exchange
+    // stands on its own.
+    let doc = p
         .exchanges
         .iter()
-        .rev()
-        .find(|e| e.is_document && e.url == p.page_url)
-        .and_then(|e| e.challenge)
+        .rposition(|e| e.is_document && e.url == p.page_url);
+    let verdicts: Vec<Verdict> = p
+        .exchanges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let role = match doc {
+                Some(d) if d != i => Role::Requisite,
+                _ => Role::Main,
+            };
+            verdict(rules, e, role)
+        })
+        .collect();
+    if let Some(d) = doc
+        && let Verdict::Reject { criterion, detail } = &verdicts[d]
+    {
+        tracing::info!(page = %p.page_url, criterion, detail = %detail, "page not kept by its rule's criteria");
+        return Ok(None);
+    }
+    let mut m = Manifest::new(&p.page_url, p.captured_at);
+    let rule = doc.map(|d| p.exchanges[d].rule).or_else(|| {
+        p.exchanges
+            .iter()
+            .zip(&verdicts)
+            .find(|(_, v)| v.keeps())
+            .map(|(e, _)| e.rule)
+    });
+    let Some(rule) = rule else {
+        return Ok(None);
+    };
+    m.rule = Some(rules.rule(rule).name.clone());
+    m.collection = rules.collection(rule).map(str::to_owned);
+    m.private = p.exchanges.iter().any(|e| e.logged_in);
+    // The final page decides: a challenge that was then solved is fine.
+    m.failed = doc
+        .and_then(|d| p.exchanges[d].challenge)
         .map(str::to_owned);
     let mut batch = store.batch();
-    for e in p.exchanges {
+    for (e, v) in p.exchanges.into_iter().zip(verdicts) {
+        let mut notes: Vec<String> = e.request_note.into_iter().collect();
+        let keep_body = match v {
+            Verdict::Keep => true,
+            Verdict::KeepWithoutBody(why) => {
+                notes.push(why);
+                false
+            }
+            Verdict::Reject { .. } => continue,
+        };
         let request_body = match &e.request_body {
             Some(b) if !b.is_empty() => Some(batch.put(b)?),
             _ => None,
         };
-        let mut notes: Vec<String> = e.request_note.into_iter().collect();
         let response_body = match e.response_body {
+            Copied::Complete(_) if !keep_body => None,
             Copied::Complete(k) if k.is_empty() => None,
             Copied::Complete(Kept {
                 spooled: Some(s), ..
@@ -279,5 +401,8 @@ fn commit(store: &Store, mut p: Page) -> ferovault_store::Result<CaptureId> {
             },
         });
     }
-    batch.commit(&m)
+    if m.exchanges.is_empty() {
+        return Ok(None);
+    }
+    batch.commit(&m).map(Some)
 }

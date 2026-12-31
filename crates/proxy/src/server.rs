@@ -147,7 +147,12 @@ impl RunningProxy {
                 }
             })
         };
-        let recorder = Recorder::new(store.clone(), config.page_idle, Some(hook));
+        let recorder = Recorder::new(
+            store.clone(),
+            config.rules.clone(),
+            config.page_idle,
+            Some(hook),
+        );
         let idle = config.page_idle;
         let mode = config.mode;
         let shared = Arc::new(Shared {
@@ -242,6 +247,11 @@ impl RunningProxy {
     /// Captures written so far.
     pub fn captures_written(&self) -> u64 {
         self.recorder.written()
+    }
+
+    /// Pages not written because their rule's criteria do not keep them.
+    pub fn captures_rejected(&self) -> u64 {
+        self.recorder.rejected()
     }
 
     /// Captures that failed to write.

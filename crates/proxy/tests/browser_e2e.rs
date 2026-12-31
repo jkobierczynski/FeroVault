@@ -190,7 +190,7 @@ async fn load(proxy: &RunningProxy, leaves: &LeafCache, dpr: u32, url: &str) -> 
 
 fn proxy_config(roots: Vec<rustls::pki_types::CertificateDer<'static>>, mode: Mode) -> ProxyConfig {
     ProxyConfig {
-        record: vec![Pattern::parse("localhost:*").unwrap()],
+        rules: archive(&["localhost:*"]),
         upstream: Upstream::Roots(roots),
         page_idle: Duration::from_secs(60),
         mode,
