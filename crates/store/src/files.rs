@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jurgen Kobierczynski
+
+//! Blob files on disk: loose files for large blobs, pack files for small
+//! ones.
+//!
+//! Loose blob, `blobs/ab/<hash>`:
+//!
+//! ```text
+//! "FVB1" | codec: u8 | raw_len: u64 LE | data
+//! ```
+//!
+//! Pack file, `packs/<id>.pack`: the header `"FVPACK1\n"`, then entries
+//! appended one after another:
+//!
+//! ```text
+//! "FVE1" | hash: [u8; 32] | codec: u8 | raw_len: u64 LE | stored_len: u64 LE | data
+//! ```
+//!
+//! Neither format is trusted on read: the decoded content must hash to the
+//! name it was asked for.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::codec::{self, Codec, Encoded};
+use crate::{Error, Hash, Result};
+
+const LOOSE_MAGIC: &[u8; 4] = b"FVB1";
+const LOOSE_HEADER: u64 = 4 + 1 + 8;
+pub(crate) const PACK_MAGIC: &[u8; 8] = b"FVPACK1\n";
+const ENTRY_MAGIC: &[u8; 4] = b"FVE1";
+pub(crate) const ENTRY_HEADER: u64 = 4 + 32 + 1 + 8 + 8;
+
+/// Where a blob lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Location {
+    Loose,
+    Pack { id: u64, offset: u64 },
+}
+
+pub(crate) fn loose_path(root: &Path, h: &Hash) -> PathBuf {
+    let hex = h.to_hex();
+    root.join("blobs").join(&hex[..2]).join(hex)
+}
+
+pub(crate) fn pack_path(root: &Path, id: u64) -> PathBuf {
+    root.join("packs").join(format!("{id:010}.pack"))
+}
+
+/// Parse a pack file name back to its id.
+pub(crate) fn pack_id(name: &str) -> Option<u64> {
+    name.strip_suffix(".pack")?.parse().ok()
+}
+
+/// Make a rename or a new file in `dir` durable.
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Write a loose blob: temporary file, fsync, rename. The caller syncs the
+/// directory before committing the index.
+pub(crate) fn write_loose(
+    root: &Path,
+    h: &Hash,
+    enc: &Encoded<'_>,
+    raw_len: u64,
+    fail: &crate::Fail,
+) -> Result<PathBuf> {
+    static TMP: AtomicU64 = AtomicU64::new(0);
+    let path = loose_path(root, h);
+    let dir = path.parent().expect("blob path has a parent");
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        "{}.tmp-{}-{}",
+        h.to_hex(),
+        std::process::id(),
+        TMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut f = File::create(&tmp)?;
+    f.write_all(LOOSE_MAGIC)?;
+    f.write_all(&[enc.codec as u8])?;
+    f.write_all(&raw_len.to_le_bytes())?;
+    f.write_all(&enc.data)?;
+    f.sync_all()?;
+    drop(f);
+    fail.check(crate::FailPoint::LooseTmpWritten)?;
+    fs::rename(&tmp, &path)?;
+    fail.check(crate::FailPoint::LooseRenamed)?;
+    Ok(dir.to_path_buf())
+}
+
+/// Read and verify a loose blob.
+pub(crate) fn read_loose(root: &Path, h: &Hash) -> Result<Vec<u8>> {
+    let path = loose_path(root, h);
+    let mut buf = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::Corrupt(format!("loose blob {h} is missing")));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if buf.len() < LOOSE_HEADER as usize || &buf[..4] != LOOSE_MAGIC {
+        return Err(Error::Corrupt(format!("loose blob {h}: bad header")));
+    }
+    let codec = Codec::from_u8(buf[4])?;
+    let raw_len = u64::from_le_bytes(buf[5..13].try_into().expect("8 bytes"));
+    let data = buf.split_off(LOOSE_HEADER as usize);
+    verify(h, codec::decode(codec, data, raw_len)?)
+}
+
+pub(crate) fn loose_stored_len(stored: usize) -> u64 {
+    LOOSE_HEADER + stored as u64
+}
+
+fn verify(h: &Hash, data: Vec<u8>) -> Result<Vec<u8>> {
+    if Hash::of(&data) != *h {
+        return Err(Error::Corrupt(format!(
+            "blob {h}: content does not match its hash"
+        )));
+    }
+    Ok(data)
+}
+
+/// The pack file currently being appended to.
+pub(crate) struct ActivePack {
+    pub id: u64,
+    pub file: File,
+    pub len: u64,
+}
+
+impl ActivePack {
+    /// Create a new, empty pack file.
+    pub(crate) fn create(root: &Path, id: u64) -> Result<Self> {
+        let path = pack_path(root, id);
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        file.write_all(PACK_MAGIC)?;
+        sync_dir(path.parent().expect("pack path has a parent"))?;
+        Ok(Self {
+            id,
+            file,
+            len: PACK_MAGIC.len() as u64,
+        })
+    }
+
+    /// Reopen an existing pack whose committed content ends at `len`.
+    pub(crate) fn reopen(root: &Path, id: u64, len: u64) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(pack_path(root, id))?;
+        Ok(Self { id, file, len })
+    }
+
+    /// Append an entry and return its offset. Nothing is synced here; the
+    /// batch syncs touched packs before it commits.
+    pub(crate) fn append(
+        &mut self,
+        h: &Hash,
+        enc: &Encoded<'_>,
+        raw_len: u64,
+        fail: &crate::Fail,
+    ) -> Result<u64> {
+        let mut entry = Vec::with_capacity(ENTRY_HEADER as usize + enc.data.len());
+        entry.extend_from_slice(ENTRY_MAGIC);
+        entry.extend_from_slice(h.as_bytes());
+        entry.push(enc.codec as u8);
+        entry.extend_from_slice(&raw_len.to_le_bytes());
+        entry.extend_from_slice(&(enc.data.len() as u64).to_le_bytes());
+        entry.extend_from_slice(&enc.data);
+        if fail.hit(crate::FailPoint::PackAppend) {
+            // A torn write: only part of the entry reaches the file.
+            self.file.write_all(&entry[..entry.len() / 2])?;
+            return Err(Error::Injected);
+        }
+        let offset = self.len;
+        self.file.write_all(&entry)?;
+        self.len += entry.len() as u64;
+        Ok(offset)
+    }
+}
+
+/// Read and verify a packed blob.
+pub(crate) fn read_packed(root: &Path, h: &Hash, id: u64, offset: u64) -> Result<Vec<u8>> {
+    let mut f = match File::open(pack_path(root, id)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::Corrupt(format!("pack {id} is missing")));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    f.seek(SeekFrom::Start(offset))?;
+    let mut head = [0u8; ENTRY_HEADER as usize];
+    f.read_exact(&mut head)
+        .map_err(|_| Error::Corrupt(format!("pack {id}: entry at {offset} is cut off")))?;
+    if &head[..4] != ENTRY_MAGIC || &head[4..36] != h.as_bytes() {
+        return Err(Error::Corrupt(format!(
+            "pack {id}: no entry for {h} at {offset}"
+        )));
+    }
+    let codec = Codec::from_u8(head[36])?;
+    let raw_len = u64::from_le_bytes(head[37..45].try_into().expect("8 bytes"));
+    let stored = u64::from_le_bytes(head[45..53].try_into().expect("8 bytes"));
+    let mut data =
+        vec![0u8; usize::try_from(stored).map_err(|_| Error::Corrupt("entry too large".into()))?];
+    f.read_exact(&mut data)
+        .map_err(|_| Error::Corrupt(format!("pack {id}: entry at {offset} is cut off")))?;
+    verify(h, codec::decode(codec, data, raw_len)?)
+}
