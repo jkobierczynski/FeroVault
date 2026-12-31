@@ -346,15 +346,19 @@ impl HttpHandler for Handler {
                 if is_websocket(&parts.headers) {
                     return self.forward(parts, body, &url);
                 }
-                let bytes = if body_is_empty(&parts.headers, &parts.method) {
-                    Some(Bytes::new())
-                } else {
-                    read_body(body, self.shared.config.max_request_body).await
-                };
-                let Some(bytes) = bytes else {
+                // Only a body known to fit is read for matching. A larger one,
+                // or one of unknown length, goes live untouched: the live
+                // site must get the request whatever the archive holds.
+                let fits = body_is_empty(&parts.headers, &parts.method)
+                    || content_length(&parts.headers)
+                        .is_some_and(|n| n <= self.shared.config.max_request_body as u64);
+                if !fits {
+                    return self.forward(parts, body, &url);
+                }
+                let Some(bytes) = read_body(body, self.shared.config.max_request_body).await else {
                     return replay::plain(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "request body too large",
+                        StatusCode::BAD_REQUEST,
+                        "request body incomplete",
                         "error",
                     )
                     .into();
@@ -510,6 +514,18 @@ impl HttpHandler for Handler {
             .fetch_add(1, Ordering::Relaxed);
         true
     }
+}
+
+fn content_length(h: &HeaderMap) -> Option<u64> {
+    if h.contains_key(header::TRANSFER_ENCODING) {
+        return None;
+    }
+    h.get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn body_is_empty(h: &HeaderMap, m: &Method) -> bool {

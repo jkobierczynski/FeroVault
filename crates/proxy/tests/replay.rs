@@ -519,6 +519,29 @@ async fn archive_first_uses_the_archive_and_fetches_the_rest_live() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn large_request_bodies_go_live_in_archive_first() {
+    let w = world(&[("/upload", Resp2::new("text/plain", "stored"))], |c| {
+        c.max_request_body = 16
+    })
+    .await;
+    w.s.proxy.set_mode(Mode::ArchiveFirst);
+    let before = w.site.seen.lock().unwrap().len();
+    let big = vec![b'x'; 1000];
+    let g = w
+        .get(
+            "POST",
+            "/upload",
+            &[("content-type", "application/octet-stream")],
+            &big,
+        )
+        .await;
+    assert_eq!((g.status, g.body.as_slice()), (200, &b"stored"[..]));
+    let seen = w.site.seen.lock().unwrap();
+    assert_eq!(seen.len(), before + 1, "the upload did not reach the site");
+    assert_eq!(seen.last().unwrap().body.len(), 1000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn live_with_fallback_uses_the_archive_when_the_site_fails() {
     let w = world(&[("/doc", Resp2::new("text/plain", "v1"))], |_| {}).await;
     w.record(&["/doc"]).await;
