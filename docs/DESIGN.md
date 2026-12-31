@@ -72,7 +72,7 @@ Headless Chromium runs as a separate, restricted process. It is optional, and a 
 | Console and command line | x86\_64 | x86\_64 and arm64 | Apple silicon and Intel |
 | Certificate installation | Windows certificate store | System store and the browser’s own store | Keychain |
 
-Firefox can keep its own certificate store on any system, so the setup wizard checks it separately. On Windows and macOS, Firefox also trusts the system store unless that is turned off. On Linux, Chrome and Firefox read only their own NSS stores, so the wizard installs the certificate there as well.
+Firefox can keep its own certificate store on any system, so the setup wizard checks it separately. On Windows and macOS, Firefox also trusts the system store unless that is turned off. On Linux, Chrome and Firefox read only their own NSS stores, so the wizard installs the certificate there as well. On macOS, trusting the certificate always needs your approval in a dialog; the wizard checks afterwards that it is trusted, and an unattended install needs an MDM profile.
 
 All code is licensed **GPL-3.0-or-later**, including the extension and the API client. Dependencies must have a GPL-compatible licence, and an automated check enforces this on every build.
 
