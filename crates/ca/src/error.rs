@@ -69,6 +69,10 @@ pub enum Error {
         /// Its standard error, or standard output if that was empty.
         output: String,
     },
+    /// The certificate was added but is not trusted: the system wants an
+    /// approval that was not given (macOS).
+    #[error("{0}: the certificate is stored but not trusted; it needs approval in the dialog")]
+    ApprovalNeeded(String),
     /// No known system certificate store layout was found.
     #[error("no known system certificate store on this system")]
     NoSystemStore,

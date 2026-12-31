@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 struct Fake {
     log: RefCell<Vec<String>>,
     installed: RefCell<bool>,
+    refuse_trust: RefCell<bool>,
     cert: CaCert,
 }
 
@@ -26,6 +27,7 @@ impl Fake {
         Self {
             log: RefCell::new(Vec::new()),
             installed: RefCell::new(false),
+            refuse_trust: RefCell::new(false),
             cert: cert.clone(),
         }
     }
@@ -82,6 +84,14 @@ impl Runner for Fake {
                 }
             }
             ("security", Some("add-trusted-cert")) => *self.installed.borrow_mut() = true,
+            ("security", Some("dump-trust-settings")) => {
+                if *self.installed.borrow() && !*self.refuse_trust.borrow() {
+                    out.stdout = format!(
+                        "Number of trusted certs = 2\nCert 0: other\nCert 1: {}\n   Number of trust settings : 1\n",
+                        self.cert.name()
+                    );
+                }
+            }
             ("security", Some("delete-certificate")) => *self.installed.borrow_mut() = false,
             _ => {}
         }
@@ -147,6 +157,7 @@ fn macos_commands() {
         vec![
             find.clone(),
             format!("security add-trusted-cert -d -r trustRoot -p ssl -k {kc} FILE"),
+            "security dump-trust-settings -d".to_owned(),
             find.clone(),
             find.clone(),
             "security remove-trusted-cert -d FILE".to_owned(),
@@ -155,6 +166,13 @@ fn macos_commands() {
             find,
         ]
     );
+    // Stored but not approved: reported, not claimed as trusted.
+    let r = Fake::new(&c);
+    *r.refuse_trust.borrow_mut() = true;
+    assert!(matches!(
+        store.install(&c, &r),
+        Err(Error::ApprovalNeeded(_))
+    ));
     // Another certificate with the same name is not ours.
     let other = cert();
     *r.installed.borrow_mut() = true;
