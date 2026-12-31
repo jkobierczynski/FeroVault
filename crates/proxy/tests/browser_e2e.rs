@@ -323,7 +323,19 @@ async fn replay(dir: &std::path::Path, site: Option<&Site>) {
     // The beacon was recorded too, so it is replayed (exact), not answered
     // empty; empty answers are covered in tests/replay.rs.
     assert!(st.exact >= 5, "page, css, js, json, beacon: {st:?}");
-    assert_eq!(st.miss, 0, "{st:?}, missed: {:?}", proxy.recent_misses());
+    // Only the page's own origin counts: Chrome also makes background
+    // calls of its own (time sync, Google services), which offline are
+    // answered "not archived" and never leave the proxy.
+    let origin = url.trim_end_matches("/page.html").to_owned();
+    let page_misses: Vec<String> = proxy
+        .recent_misses()
+        .into_iter()
+        .filter(|u| u.starts_with(&origin))
+        .collect();
+    assert!(
+        page_misses.is_empty(),
+        "{st:?}, page requests missed: {page_misses:?}"
+    );
     // Nothing reached the network.
     assert_eq!(st.upstream, 0, "{st:?}");
     if let (Some(s), Some(n)) = (site, conns) {
