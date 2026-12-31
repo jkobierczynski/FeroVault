@@ -133,3 +133,45 @@ jobs:
 
       - name: build
         run: cargo build --workspace --all-targets --locked
+
+  # A short run of every fuzz target on each push. Longer runs are done
+  # locally; see fuzz/README.md.
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-fuzz
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+
+      - name: lock file is current
+        working-directory: fuzz
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: run
+        working-directory: fuzz
+        shell: bash
+        run: |
+          set -o pipefail
+          for t in $(cargo fuzz list); do
+            mkdir -p "corpus/$t"
+            if ! cargo fuzz run "$t" "corpus/$t" "seeds/$t" -- -max_total_time=60 2>&1 | tee "$t.log"; then
+              input=$(for f in artifacts/"$t"/*; do echo "$f: $(xxd -p "$f" | tr -d '\n')"; done)
+              msg=$(grep -E -A4 'panicked|SUMMARY' "$t.log" | head -n 40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+              echo "::error title=fuzz target $t failed::${msg}%0A${input}"
+              exit 1
+            fi
+          done

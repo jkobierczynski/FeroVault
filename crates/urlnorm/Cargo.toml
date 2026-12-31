@@ -9,5 +9,15 @@ authors.workspace = true
 repository.workspace = true
 publish = false
 
+[dependencies]
+idna = "1.1"
+percent-encoding = "2.3"
+regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode"] }
+thiserror = "2"
+url = "2.5"
+
+[dev-dependencies]
+proptest = "1.12"
+
 [lints]
 workspace = true
