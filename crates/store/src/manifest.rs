@@ -34,6 +34,14 @@ pub struct Manifest {
     /// Other blobs that belong to the capture, such as a page snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// Captured while logged in: left out of exports and sharing unless
+    /// included on purpose.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
+    /// Why the capture failed, for example a bot challenge page. Cleanup
+    /// removes failed captures first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
 }
 
 /// One request and its response.
@@ -57,6 +65,10 @@ pub struct Exchange {
     /// Response body as received (still content-encoded), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body: Option<Hash>,
+    /// Why a body is missing although there was one, for example
+    /// `too large` or `incomplete`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_note: Option<String>,
 }
 
 /// A header. Values that are not UTF-8 are kept byte for byte.
@@ -122,6 +134,8 @@ impl Manifest {
             collection: None,
             exchanges: Vec::new(),
             attachments: Vec::new(),
+            private: false,
+            failed: None,
         }
     }
 
@@ -163,6 +177,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manifests_without_the_1e_fields_still_read() {
+        let old = br#"{"version":1,"captured_at":5,"page_url":"https://a.example/","exchanges":[{"started_at":5,"method":"GET","url":"https://a.example/","request_headers":[],"status":200,"response_headers":[]}]}"#;
+        let m = Manifest::from_bytes(old).unwrap();
+        assert!(!m.private);
+        assert_eq!(m.failed, None);
+        assert_eq!(m.exchanges[0].body_note, None);
+        // And the new fields are left out when unset, so old readers are
+        // not surprised by them.
+        let s = String::from_utf8(m.to_bytes().unwrap()).unwrap();
+        assert!(
+            !s.contains("private") && !s.contains("failed") && !s.contains("body_note"),
+            "{s}"
+        );
+    }
+
+    #[test]
     fn header_bytes_survive() {
         let h = Header::new("x-odd", &[0xff, b'a']);
         let json = serde_json::to_string(&h).unwrap();
@@ -185,6 +215,7 @@ mod tests {
                 status: 200,
                 response_headers: vec![],
                 response_body: Some(body),
+                body_note: None,
             });
         }
         let mut want = vec![a, b];

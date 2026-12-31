@@ -60,6 +60,7 @@ fn add(store: &Store, tag: u32, picks: &[usize]) -> CaptureId {
             status: 200,
             response_headers: vec![],
             response_body: Some(h),
+            body_note: None,
         });
     }
     // A body only this capture has.

@@ -81,6 +81,7 @@ proptest! {
                             status: 200,
                             response_headers: vec![],
                             response_body: Some(h),
+                            body_note: None,
                         });
                     }
                     let id = b.commit(&m).unwrap();
@@ -156,6 +157,7 @@ fn same_content_is_stored_once() {
             status: 200,
             response_headers: vec![],
             response_body: Some(h),
+            body_note: None,
         });
         ids.push(b.commit(&m).unwrap());
     }

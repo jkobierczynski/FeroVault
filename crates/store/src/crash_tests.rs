@@ -56,6 +56,7 @@ fn capture(store: &Store, url: &str, names: &[&str]) -> Result<CaptureId> {
             status: 200,
             response_headers: vec![Header::new("content-type", b"text/plain")],
             response_body: Some(h),
+            body_note: None,
         });
     }
     batch.commit(&m)

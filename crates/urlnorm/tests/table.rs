@@ -308,3 +308,22 @@ fn pattern_rejects() {
     assert!(Pattern::parse("re:x").unwrap().is_regex());
     assert!(!Pattern::parse("x.org").unwrap().is_regex());
 }
+
+#[test]
+fn site_matching_ignores_path_and_query() {
+    let site = |u: &str| canonical(u).unwrap();
+    let p = Pattern::parse("https://*.example.com/advisories/**").unwrap();
+    assert!(p.may_match_site(&site("https://www.example.com/")));
+    assert!(!p.may_match_site(&site("https://example.com/")));
+    assert!(!p.may_match_site(&site("http://www.example.com/")));
+    assert!(!p.may_match_site(&site("https://www.example.com:8443/")));
+    let p = Pattern::parse("**/login*").unwrap();
+    assert!(p.may_match_site(&site("https://any.host/")));
+    let p = Pattern::parse("example.com:*").unwrap();
+    assert!(p.may_match_site(&site("https://example.com:8443/")));
+    assert!(
+        Pattern::parse("re:nothing")
+            .unwrap()
+            .may_match_site(&site("https://a.b/"))
+    );
+}
