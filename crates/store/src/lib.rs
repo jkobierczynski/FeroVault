@@ -584,7 +584,11 @@ impl Batch {
             for id in self.packs.keys() {
                 match &w.active {
                     Some(p) if p.id == *id => p.file.sync_data()?,
-                    _ => File::open(files::pack_path(&inner.root, *id))?.sync_all()?,
+                    // Windows needs write access to flush a file.
+                    _ => fs::OpenOptions::new()
+                        .write(true)
+                        .open(files::pack_path(&inner.root, *id))?
+                        .sync_all()?,
                 }
             }
         }
