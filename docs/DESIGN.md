@@ -72,7 +72,7 @@ Headless Chromium runs as a separate, restricted process. It is optional, and a 
 | Console and command line | x86\_64 | x86\_64 and arm64 | Apple silicon and Intel |
 | Certificate installation | Windows certificate store | System store and the browser’s own store | Keychain |
 
-Firefox can keep its own certificate store on any system, so the setup wizard checks it separately.
+Firefox can keep its own certificate store on any system, so the setup wizard checks it separately. On Windows and macOS, Firefox also trusts the system store unless that is turned off. On Linux, Chrome and Firefox read only their own NSS stores, so the wizard installs the certificate there as well.
 
 All code is licensed **GPL-3.0-or-later**, including the extension and the API client. Dependencies must have a GPL-compatible licence, and an automated check enforces this on every build.
 
@@ -326,6 +326,8 @@ For a server on the public internet, reach both ports through WireGuard or anoth
 ### Interception
 
 - The certificate authority is generated on the server at installation, and its private key never leaves that server.
+- The key is stored encrypted (PKCS#8). The secret that decrypts it is a separate file outside the data folder, so a backup or export of the data folder holds no usable key. Replacing the authority makes a new key and a new secret.
+- Leaf certificates are issued per host, valid for 30 days, and kept in memory only.
 - Hosts that match no rule are not decrypted.
 - A never-intercept list always wins. It ships with suggested categories such as banking, health and identity providers.
 - The proxy checks upstream certificates strictly. A certificate error is shown to you and never hidden behind the proxy’s own certificate.
