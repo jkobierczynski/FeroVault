@@ -116,6 +116,25 @@ impl Pattern {
     }
 }
 
+impl Pattern {
+    /// Whether some URL with the scheme and host (and port) of `url` could
+    /// match, whatever its path and query. The proxy uses this to decide
+    /// which hosts to intercept, when only the `CONNECT` target is known.
+    /// A `re:` pattern could match any host, so it always answers true.
+    pub fn may_match_site(&self, url: &CanonicalUrl) -> bool {
+        match &self.kind {
+            Kind::Re(_) => true,
+            Kind::Glob(g) => {
+                let scheme = match &g.scheme {
+                    None => matches!(url.scheme(), "http" | "https"),
+                    Some(r) => r.is_match(url.scheme()),
+                };
+                scheme && g.host.as_ref().is_none_or(|r| r.is_match(&url.authority()))
+            }
+        }
+    }
+}
+
 impl std::str::FromStr for Pattern {
     type Err = Error;
 

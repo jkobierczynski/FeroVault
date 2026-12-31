@@ -130,7 +130,9 @@ It offers:
 - A timeline of earlier captures, with Compare next to each one.
 - Collection, tags and a note at the moment of saving.
 
-The recorder streams each response to the browser while it hashes and stores it, so long downloads, long polls and event streams are never held in memory or delayed.
+The recorder streams each response to the browser while it keeps a copy, so long downloads, long polls and event streams are never delayed. The copy is held in memory up to a size limit (64 MB by default) and written when the body ends; a larger body still reaches the browser in full and is recorded without it. Writing large bodies straight to disk needs a streaming write in the store and comes later.
+
+The proxy groups exchanges into page captures: a page load opens a capture, and requests whose `Referer` is that page, or a file already in it, join it. A capture is written once the page has been quiet for a while (10 seconds by default).
 
 When you mark a page whose host was not being intercepted, the extension adds the host and reloads the page past the browser cache. Without that reload, cached files would never pass through the proxy.
 

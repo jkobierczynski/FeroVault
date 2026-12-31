@@ -54,6 +54,7 @@ fn writer_child() {
                 status: 200,
                 response_headers: vec![],
                 response_body: Some(h),
+                body_note: None,
             });
         }
         b.commit(&m).unwrap();
