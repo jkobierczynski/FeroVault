@@ -191,7 +191,7 @@ keep  = "changed-only"
 quota = "10GB"
 ```
 
-**Wildcards.** `*` matches within one part of a host or path, `**` matches across parts, and `re:` starts a regular expression. Matching runs on a normalised URL.
+**Wildcards.** `*` matches within one part of a host or path, `**` matches across parts, and `re:` starts a regular expression. Matching runs on a normalised URL. A pattern without a scheme matches http and https, a pattern without a path covers the whole site, and a pattern without a query ignores the query. A pattern can start with `**` to match any host, as in the exclude list above. The full syntax is in the `urlnorm` crate.
 
 **Criteria.** Content type, size, HTTP status, language, link depth, last-modified date, words in the text, and presence of a CSS selector. Language, text and selector criteria apply to pages only. When a page is kept, the images, styles and scripts it needs are kept with it.
 
