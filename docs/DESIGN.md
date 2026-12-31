@@ -125,7 +125,7 @@ Anything else gets the "not archived" page or a 404.
 - An unmatched GET for a tracker host also gets `204`, so a page does not wait for it.
 - The clock script is injected after `<head>`, before the page's own scripts, and only into HTML that decodes. The page is then served unencoded. The CSP hash is added to `script-src-elem`, else `script-src`, else a new `script-src` that copies `default-src`. A policy that allows `'unsafe-inline'` without a nonce or hash is left alone, because adding a hash would switch `'unsafe-inline'` off.
 - `Date` starts at the capture time and runs at normal speed, so timers and animations work. `Math.random` gets a fixed seed from the capture time.
-- A Range request for a stored full response is answered with `206` from that body, or `416` if it cannot be satisfied.
+- A Range request for a stored full response is answered with `206` from that body, or `416` if it cannot be satisfied. Replay reads the whole body into memory until step 2b0b, which streams it from the store.
 - Live with fallback asks the archive first and keeps the match. The archived copy is served when the site returns 404 or 410, or cannot be reached.
 - Time travel serves the newest capture at or before the chosen date. Before the first capture, it serves the oldest one.
 - The replay index lives in memory. It is built from the store's manifests when the proxy starts, and each new capture is added once it is written.
