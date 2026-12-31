@@ -157,6 +157,12 @@ jobs:
         with:
           workspaces: fuzz
 
+      # AddressSanitizer crashes at start-up with the runner kernel's
+      # default address-space randomisation (32 bits); 28 is what it
+      # supports.
+      - name: ASan-compatible ASLR
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
       - name: lock file is current
         working-directory: fuzz
         run: cargo metadata --locked --format-version 1 > /dev/null
@@ -169,8 +175,14 @@ jobs:
           for t in $(cargo fuzz list); do
             mkdir -p "corpus/$t"
             if ! cargo fuzz run "$t" "corpus/$t" "seeds/$t" -- -max_total_time=60 2>&1 | tee "$t.log"; then
-              input=$(for f in artifacts/"$t"/*; do echo "$f: $(xxd -p "$f" | tr -d '\n')"; done)
-              msg=$(grep -E -A4 'panicked|SUMMARY' "$t.log" | head -n 40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+              # Under `bash -e` a failing substitution would exit before
+              # the annotation, so none of these may fail.
+              input=$(for f in artifacts/"$t"/*; do
+                [ -f "$f" ] && echo "$f: $(od -An -tx1 -v "$f" | tr -d ' \n')"
+              done || true)
+              msg=$(grep -E -A4 'panicked|SUMMARY|error' "$t.log" | head -n 40 || true)
+              [ -n "$msg" ] || msg=$(tail -n 40 "$t.log")
+              msg=$(printf '%s\n' "$msg" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
               echo "::error title=fuzz target $t failed::${msg}%0A${input}"
               exit 1
             fi
