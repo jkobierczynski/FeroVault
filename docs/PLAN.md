@@ -85,7 +85,7 @@ The spike is meant to be thrown away. Its value is in the findings: which
 matching rules are really needed, how HTTP/2 and WebSockets behave, and
 which sites cannot work.
 
-Status: phase 0 and 1a to 1d are done. The spike's results are in
+Status: phase 0, 1a to 1d and 1e0 are done. The spike's results are in
 [spike-0b-findings.md](spike-0b-findings.md). The changes they caused are
 built into steps 1e, 1f, 2a and 2c below.
 

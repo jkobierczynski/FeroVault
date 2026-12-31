@@ -147,7 +147,7 @@ Rules choose the engine. In automatic mode the HTTP engine runs first, and a pag
 
 The Chromium engine records at a device pixel ratio of 2, so that the larger image variants are stored as well. Every crawl is a first visit, so each site can store a consent cookie or a step that dismisses its consent dialog. Without one, the archived pages show that dialog.
 
-The proxy engine can build on [hudsucker](https://docs.rs/crate/hudsucker/latest), a Rust interception proxy with HTTP/2 and WebSocket support, licensed MIT or Apache-2.0. In version 0.25, a connection that is neither HTTP nor TLS after `CONNECT` is tunnelled to the real host without asking the handler. That breaks the offline guarantee, so FeroVault carries a patch until the upstream project accepts a hook to refuse it.
+The proxy engine can build on [hudsucker](https://docs.rs/crate/hudsucker/latest), a Rust interception proxy with HTTP/2 and WebSocket support, licensed MIT or Apache-2.0. In version 0.25, a connection that is neither HTTP nor TLS after `CONNECT` is tunnelled to the real host without asking the handler. The same happens for hosts the proxy does not intercept. That breaks the offline guarantee, so FeroVault carries a patch (`vendor/hudsucker`) until the upstream project has a hook: `should_tunnel` is asked before any tunnel is opened and can refuse it.
 
 ### Capture quality
 

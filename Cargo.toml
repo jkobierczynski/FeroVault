@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/store", "crates/urlnorm", "crates/rules", "crates/proxy", "crates/ca", "crates/crawler", "crates/compare", "crates/api", "crates/client", "crates/server", "crates/cli", "crates/console"]
-exclude = ["spike", "fuzz"]
+exclude = ["spike", "fuzz", "vendor"]
 
 [workspace.package]
 version = "0.0.0"
@@ -23,3 +23,8 @@ undocumented_unsafe_blocks = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# hudsucker 0.25.0 with a `should_tunnel` hook (step 1e0), until upstream
+# has one. See vendor/README.md.
+[patch.crates-io]
+hudsucker = { path = "vendor/hudsucker" }
