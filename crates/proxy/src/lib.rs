@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jurgen Kobierczynski
 
-//! The intercepting proxy and recorder (step 1e). Replay is step 1f.
+//! The intercepting proxy, recorder (step 1e) and replay (step 1f).
 //!
 //! - Only hosts that a record pattern could match are decrypted, never a
 //!   host on the never-intercept list or a known tracker. Every other
@@ -18,12 +18,26 @@
 //! - A capture whose final page is a bot challenge or block page is marked
 //!   failed.
 //!
+//! - Replay answers each request from the first matching tier (exact,
+//!   normalised, per-site, image variant), then empty answers offline,
+//!   then "not archived". Every replayed response carries
+//!   `x-ferovault-capture`, `x-ferovault-captured-at` and
+//!   `x-ferovault-tier`.
+//! - In Offline and Time travel mode nothing reaches the network: no
+//!   upstream request, no tunnel, no WebSocket, no other protocol, and so no
+//!   DNS lookup either.
+//!
 //! Upstream TLS uses aws-lc-rs.
 
 mod challenge;
 mod config;
+mod freeze;
 mod handler;
+mod index;
+mod keys;
+mod mode;
 mod recorder;
+mod replay;
 mod server;
 mod strip;
 mod tee;
@@ -31,8 +45,9 @@ mod trackers;
 mod upstream;
 
 pub use challenge::detect as detect_challenge;
-pub use config::{ProxyConfig, Upstream};
-pub use server::RunningProxy;
+pub use config::{ProxyConfig, SiteRule, Upstream};
+pub use mode::Mode;
+pub use server::{ReplayStats, RunningProxy};
 pub use trackers::{DEFAULT_TRACKERS, Trackers};
 
 /// Errors from starting the proxy.
@@ -47,4 +62,7 @@ pub enum Error {
     /// Socket.
     #[error("socket: {0}")]
     Io(std::io::Error),
+    /// Building the replay index from the store.
+    #[error("replay index: {0}")]
+    Index(String),
 }

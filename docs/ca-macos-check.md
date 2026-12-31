@@ -6,6 +6,8 @@ runner has no user to give it. Apple's only unattended way is an MDM
 configuration profile. So this check is done by hand on a Mac, once per
 change to the macOS store code, and the result is noted in the pull request.
 
+Status: not run yet. No Mac is available, so trust on macOS is unverified.
+
 It takes a few minutes and needs Rust, Google Chrome and an administrator
 account. It adds a test CA to the System keychain and removes it again.
 

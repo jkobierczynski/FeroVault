@@ -85,7 +85,9 @@ The spike is meant to be thrown away. Its value is in the findings: which
 matching rules are really needed, how HTTP/2 and WebSockets behave, and
 which sites cannot work.
 
-Status: phase 0, 1a to 1d, 1e0 and 1e are done. The spike's results are in
+Status: phase 0, 1a to 1d, 1e0, 1e and 1f are done. Certificate trust on
+macOS is not verified: CI cannot approve the trust dialog and no Mac is
+available for the manual check (docs/ca-macos-check.md). The spike's results are in
 [spike-0b-findings.md](spike-0b-findings.md). The changes they caused are
 built into steps 1e, 1f, 2a and 2c below.
 
@@ -116,6 +118,7 @@ Exit test: scheduled crawls run and the disk reserve holds.
 | Step | Size | Work | Done when |
 | --- | --- | --- | --- |
 | 2a | M | `rules`: TOML schema from the design, precedence, criteria, retention, quota, per-site replay settings (matching rules, clock freezing), dry run with sample crawl | Dry run lists matches and the deciding rule |
+| 2b0 | S | `store`: streaming blob write (spool to disk while hashing, no whole body in memory); the recorder writes large bodies through it instead of holding a copy | Recording a body larger than memory limits keeps memory flat; crash tests still pass |
 | 2b | M | `crawler` HTTP engine: queue in SQLite, depth/max pages, robots.txt, per-host rate limit, 429/503 back-off, resume after restart; fetches through the proxy | Crawl of a local test site is resumable and polite |
 | 2c | M | `crawler` Chromium engine (optional, restricted process), scroll and network-idle, automatic engine selection, recording at device pixel ratio 2, per-site consent cookie or dismiss step | JS test site captured by Chromium, static one by HTTP; a fixture consent dialog is not in the capture |
 | 2d | S | Scheduler: cron and adaptive intervals | Jobs run on time across restarts |

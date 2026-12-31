@@ -1,30 +1,71 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jurgen Kobierczynski
 
-//! The hudsucker handler: decides what to intercept, records, and shows
-//! upstream errors.
+//! The hudsucker handler: decides what to intercept, replays, records, and
+//! shows upstream errors.
 
 use std::error::Error as StdError;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ferovault_store::Header;
-use ferovault_urlnorm::canonical;
+use bytes::Bytes;
+use ferovault_store::{Header, Store};
+use ferovault_urlnorm::{CanonicalUrl, canonical};
+use http_body_util::{BodyExt, Limited};
 use hudsucker::hyper::header::{self, HeaderValue};
 use hudsucker::hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hudsucker::rustls::server::ClientHello;
 use hudsucker::{Body, HttpContext, HttpHandler, RequestOrResponse};
 use tokio::sync::oneshot;
 
-use crate::ProxyConfig;
-use crate::challenge;
+use crate::index::{Entry, ReplayIndex, RequestKeys, Tier};
 use crate::recorder::{Recorded, Recorder};
-use crate::strip;
+use crate::replay::{self, Asked};
 use crate::tee::{Copied, Tee};
+use crate::{Mode, ProxyConfig, challenge, strip};
+
+/// Counts of how requests were answered, for tests and the console.
+#[derive(Default)]
+pub struct Counters {
+    pub exact: AtomicU64,
+    pub normalised: AtomicU64,
+    pub site: AtomicU64,
+    pub image_variant: AtomicU64,
+    pub empty: AtomicU64,
+    pub miss: AtomicU64,
+    /// Requests, tunnels and WebSockets refused offline.
+    pub refused: AtomicU64,
+    /// Every attempt to reach a real server: upstream connections, tunnels
+    /// and WebSocket upgrades passed on.
+    pub upstream: Arc<AtomicU64>,
+}
+
+impl Counters {
+    fn tier(&self, t: Tier) {
+        match t {
+            Tier::Exact => &self.exact,
+            Tier::Normalised => &self.normalised,
+            Tier::Site => &self.site,
+            Tier::ImageVariant => &self.image_variant,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 pub(crate) struct Shared {
     pub config: ProxyConfig,
     pub recorder: Arc<Recorder>,
+    pub store: Store,
+    pub index: Arc<ReplayIndex>,
+    pub mode: RwLock<Mode>,
+    pub counters: Counters,
+}
+
+impl Shared {
+    pub fn mode(&self) -> Mode {
+        *self.mode.read().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// One instance sees one request and its response.
@@ -33,6 +74,15 @@ pub(crate) struct Handler {
     shared: Arc<Shared>,
     target: String,
     pending: Option<Arc<std::sync::Mutex<Option<Pending>>>>,
+    /// Live with fallback: the archived answer, if there is one.
+    fallback: Option<Arc<Fallback>>,
+}
+
+struct Fallback {
+    entry: Entry,
+    tier: Tier,
+    method: Method,
+    headers: HeaderMap,
 }
 
 struct Pending {
@@ -53,6 +103,7 @@ impl Handler {
             shared,
             target: String::new(),
             pending: None,
+            fallback: None,
         }
     }
 }
@@ -80,6 +131,24 @@ fn is_document(method: &Method, h: &HeaderMap) -> bool {
     }
 }
 
+/// A request for an image: fetch metadata, `Accept`, or the file name.
+fn is_image(url: &CanonicalUrl, h: &HeaderMap) -> bool {
+    if let Some(d) = header_str(h, "sec-fetch-dest") {
+        return d.eq_ignore_ascii_case("image");
+    }
+    if header_str(h, "accept").is_some_and(|a| a.trim_start().starts_with("image/")) {
+        return true;
+    }
+    let p = url.path().to_ascii_lowercase();
+    [".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif", ".svg"]
+        .iter()
+        .any(|e| p.ends_with(e))
+}
+
+fn is_websocket(h: &HeaderMap) -> bool {
+    header_str(h, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
+}
+
 fn absolute_url(req: &Request<Body>) -> Option<String> {
     let uri = req.uri();
     if uri.scheme().is_some() && uri.authority().is_some() {
@@ -92,41 +161,127 @@ fn absolute_url(req: &Request<Body>) -> Option<String> {
     ))
 }
 
-impl HttpHandler for Handler {
-    async fn handle_request(
-        &mut self,
-        _ctx: &HttpContext,
-        req: Request<Body>,
-    ) -> RequestOrResponse {
-        if req.method() == Method::CONNECT {
-            return req.into();
-        }
-        let Some(url) = absolute_url(&req) else {
-            return req.into();
-        };
-        self.target = url.clone();
-        let Ok(c) = canonical(&url) else {
-            return req.into();
-        };
-        if !self.shared.config.records(&c) {
-            return req.into();
-        }
+/// Read a request body for matching, up to `limit` bytes. None: too large
+/// or failed.
+async fn read_body(body: Body, limit: usize) -> Option<Bytes> {
+    Limited::new(body, limit)
+        .collect()
+        .await
+        .ok()
+        .map(|c| c.to_bytes())
+}
+
+impl Handler {
+    /// Look the request up in the archive.
+    fn lookup(
+        &self,
+        method: &Method,
+        url: &CanonicalUrl,
+        h: &HeaderMap,
+        body: &[u8],
+    ) -> Option<(Entry, Tier)> {
+        let cfg = &self.shared.config;
+        let keys = RequestKeys::new(
+            cfg,
+            method.as_str(),
+            url,
+            header_str(h, "content-type"),
+            if body.is_empty() { None } else { Some(body) },
+        );
+        self.shared.index.find(
+            &keys,
+            header_str(h, "range"),
+            is_image(url, h),
+            self.shared.mode().as_of(),
+        )
+    }
+
+    async fn serve(
+        &self,
+        entry: Entry,
+        tier: Tier,
+        method: Method,
+        headers: HeaderMap,
+    ) -> Response<Body> {
+        let s = self.shared.clone();
+        s.counters.tier(tier);
+        let mode = s.mode();
+        let freeze = mode.is_offline()
+            && canonical(&entry.url)
+                .ok()
+                .and_then(|u| s.config.site_rule(&u).and_then(|r| r.freeze_clock))
+                .unwrap_or(s.config.freeze_clock);
+        let store = s.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let asked = Asked {
+                method: &method,
+                headers: &headers,
+            };
+            replay::from_entry(&store, &entry, tier, &asked, freeze)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            replay::plain(StatusCode::INTERNAL_SERVER_ERROR, "replay failed", "error")
+        })
+    }
+
+    /// Offline and Time travel: answer from the archive, or with an empty
+    /// answer or "not archived". Never passes anything on.
+    async fn offline(&mut self, req: Request<Body>, url: CanonicalUrl) -> RequestOrResponse {
+        let s = self.shared.clone();
         let (parts, body) = req.into_parts();
+        if is_websocket(&parts.headers) {
+            s.counters.refused.fetch_add(1, Ordering::Relaxed);
+            return replay::plain(
+                StatusCode::FORBIDDEN,
+                "FeroVault is offline: WebSocket refused",
+                "refused",
+            )
+            .into();
+        }
+        let body = if body_is_empty(&parts.headers, &parts.method) {
+            Some(Bytes::new())
+        } else {
+            read_body(body, s.config.max_request_body).await
+        };
+        if let Some(b) = &body
+            && let Some((e, t)) = self.lookup(&parts.method, &url, &parts.headers, b)
+        {
+            return self.serve(e, t, parts.method, parts.headers).await.into();
+        }
+        let asked = Asked {
+            method: &parts.method,
+            headers: &parts.headers,
+        };
+        if let Some(r) = replay::empty(&asked, s.config.trackers.contains(url.host())) {
+            s.counters.empty.fetch_add(1, Ordering::Relaxed);
+            return r.into();
+        }
+        s.counters.miss.fetch_add(1, Ordering::Relaxed);
+        replay::not_archived(url.as_str(), is_document(&parts.method, &parts.headers)).into()
+    }
+
+    /// Set up recording of a request that goes upstream.
+    fn record(
+        &mut self,
+        parts: &hudsucker::hyper::http::request::Parts,
+        body: Body,
+        url: &CanonicalUrl,
+    ) -> Body {
         let (headers, logged_in) = strip::request_headers(&parts.headers);
         let referer = header_str(&parts.headers, "referer")
             .and_then(|r| canonical(r).ok())
             .map(|r| r.as_str().to_owned());
-        let has_body = !body_is_empty(&parts.headers, &parts.method);
-        let (body, rx) = if has_body {
+        let (body, rx) = if body_is_empty(&parts.headers, &parts.method) {
+            (body, None)
+        } else {
             let (b, rx) = Tee::wrap(body, self.shared.config.max_request_body);
             (b, Some(rx))
-        } else {
-            (body, None)
         };
         let pending = Pending {
             started_at: now_ms(),
             method: parts.method.to_string(),
-            url: c.as_str().to_owned(),
+            url: url.as_str().to_owned(),
             headers,
             logged_in,
             is_document: is_document(&parts.method, &parts.headers),
@@ -135,10 +290,104 @@ impl HttpHandler for Handler {
             body: rx,
         };
         self.pending = Some(Arc::new(std::sync::Mutex::new(Some(pending))));
+        body
+    }
+
+    /// Send the request upstream (live), recording it if a rule says so.
+    fn forward(
+        &mut self,
+        parts: hudsucker::hyper::http::request::Parts,
+        body: Body,
+        url: &CanonicalUrl,
+    ) -> RequestOrResponse {
+        if is_websocket(&parts.headers) {
+            self.shared
+                .counters
+                .upstream
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let body = if self.shared.mode().records() && self.shared.config.records(url) {
+            self.record(&parts, body, url)
+        } else {
+            body
+        };
         Request::from_parts(parts, body).into()
+    }
+}
+
+impl HttpHandler for Handler {
+    async fn handle_request(
+        &mut self,
+        _ctx: &HttpContext,
+        req: Request<Body>,
+    ) -> RequestOrResponse {
+        let mode = self.shared.mode();
+        if req.method() == Method::CONNECT {
+            return req.into();
+        }
+        let url = absolute_url(&req).and_then(|u| canonical(&u).ok());
+        let Some(url) = url else {
+            if mode.is_offline() {
+                self.shared.counters.refused.fetch_add(1, Ordering::Relaxed);
+                return replay::plain(StatusCode::BAD_REQUEST, "FeroVault is offline", "refused")
+                    .into();
+            }
+            return req.into();
+        };
+        self.target = url.as_str().to_owned();
+        match mode {
+            Mode::Offline | Mode::TimeTravel(_) => self.offline(req, url).await,
+            Mode::Live => {
+                let (parts, body) = req.into_parts();
+                self.forward(parts, body, &url)
+            }
+            Mode::ArchiveFirst | Mode::LiveWithFallback => {
+                let (parts, body) = req.into_parts();
+                if is_websocket(&parts.headers) {
+                    return self.forward(parts, body, &url);
+                }
+                let bytes = if body_is_empty(&parts.headers, &parts.method) {
+                    Some(Bytes::new())
+                } else {
+                    read_body(body, self.shared.config.max_request_body).await
+                };
+                let Some(bytes) = bytes else {
+                    return replay::plain(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request body too large",
+                        "error",
+                    )
+                    .into();
+                };
+                let found = self.lookup(&parts.method, &url, &parts.headers, &bytes);
+                if mode == Mode::ArchiveFirst
+                    && let Some((e, t)) = found
+                {
+                    return self.serve(e, t, parts.method, parts.headers).await.into();
+                }
+                if let Some((entry, tier)) = found {
+                    self.fallback = Some(Arc::new(Fallback {
+                        entry,
+                        tier,
+                        method: parts.method.clone(),
+                        headers: parts.headers.clone(),
+                    }));
+                }
+                self.forward(parts, Body::from(bytes), &url)
+            }
+        }
     }
 
     async fn handle_response(&mut self, _ctx: &HttpContext, res: Response<Body>) -> Response<Body> {
+        // Live with fallback: 404 and 410 give way to the archived copy.
+        if matches!(res.status().as_u16(), 404 | 410)
+            && let Some(f) = self.fallback.take()
+        {
+            self.pending = None;
+            return self
+                .serve(f.entry.clone(), f.tier, f.method.clone(), f.headers.clone())
+                .await;
+        }
         let Some(p) = self
             .pending
             .take()
@@ -221,13 +470,23 @@ impl HttpHandler for Handler {
         err: hudsucker::hyper_util::client::legacy::Error,
     ) -> Response<Body> {
         self.pending = None;
+        // Live with fallback: an unreachable site gives way to the archive.
+        if let Some(f) = self.fallback.take() {
+            return self
+                .serve(f.entry.clone(), f.tier, f.method.clone(), f.headers.clone())
+                .await;
+        }
         error_page(&self.target, &err)
     }
 
     async fn should_intercept_connect(&mut self, _ctx: &HttpContext, req: &Request<Body>) -> bool {
-        req.uri()
-            .authority()
-            .is_some_and(|a| self.shared.config.intercepts("https", a.as_str()))
+        let Some(a) = req.uri().authority() else {
+            return false;
+        };
+        let s = &self.shared;
+        let archived =
+            canonical(&format!("https://{a}/")).is_ok_and(|u| s.index.has_host(&u.authority()));
+        s.config.intercepts(s.mode(), "https", a.as_str(), archived)
     }
 
     async fn should_intercept_tls(&mut self, _ctx: &HttpContext, _hello: ClientHello<'_>) -> bool {
@@ -240,8 +499,15 @@ impl HttpHandler for Handler {
         _req: &Request<Body>,
         _first: &[u8],
     ) -> bool {
-        // Live mode: hosts that are not intercepted pass through untouched.
-        // Offline and Time travel mode (step 1f) refuse here.
+        // Offline and Time travel: nothing leaves, whatever the protocol.
+        if self.shared.mode().is_offline() {
+            self.shared.counters.refused.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.shared
+            .counters
+            .upstream
+            .fetch_add(1, Ordering::Relaxed);
         true
     }
 }
