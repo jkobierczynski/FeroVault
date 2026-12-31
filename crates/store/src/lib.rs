@@ -43,6 +43,7 @@ mod hash;
 mod index;
 mod log;
 mod manifest;
+mod read;
 mod rebuild;
 mod spool;
 
@@ -59,6 +60,7 @@ use rusqlite::Connection;
 pub use gc::{GcOptions, GcReport};
 pub use hash::{Hash, ParseHashError};
 pub use manifest::{Attachment, Exchange, Header, HeaderValue, MANIFEST_VERSION, Manifest};
+pub use read::{Blob, BlobReader};
 pub use rebuild::RebuildReport;
 pub use spool::{Spool, Spooled};
 
@@ -408,6 +410,35 @@ impl Store {
     /// hold in memory. Store the result with [`Batch::put_spooled`].
     pub fn spool(&self) -> Spool {
         Spool::new(self.inner.clone())
+    }
+
+    /// Open a blob for reading in pieces (see [`Blob`]). Small blobs are
+    /// read and verified in memory; large ones stream from their file.
+    pub fn open_blob(&self, h: &Hash) -> Result<Blob> {
+        let locate = || {
+            let db = self.inner.db();
+            index::blob_location(&db, h)
+        };
+        let mut loc = locate()?;
+        loop {
+            let r = match loc {
+                None => return Err(Error::BlobNotFound(*h)),
+                Some(Location::Loose) => read::open_loose(&self.inner.root, h)
+                    .map(|(f, codec, len)| Blob::loose(*h, f, codec, len)),
+                Some(Location::Pack { id, offset }) => {
+                    files::read_packed(&self.inner.root, h, id, offset).map(|v| Blob::memory(*h, v))
+                }
+            };
+            // As in `get`: compaction may have moved the blob meanwhile.
+            if let Err(Error::Corrupt(_)) = r {
+                let now = locate()?;
+                if now != loc {
+                    loc = now;
+                    continue;
+                }
+            }
+            return r;
+        }
     }
 
     /// Read a blob and check it against its hash.

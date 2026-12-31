@@ -525,6 +525,50 @@ async fn archive_first_uses_the_archive_and_fetches_the_rest_live() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_archived_body_never_replays_as_complete() {
+    let mut x = 0x1234_5678u32;
+    let body: Vec<u8> = (0..2 << 20)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect();
+    let w = world(&[("/v.bin", Resp2::new("video/mp4", body.clone()))], |_| {}).await;
+    w.record(&["/v.bin"]).await;
+    let quiet = w.go(Mode::Offline);
+    // Intact: replays in full, streamed from the store.
+    let g = w.get("GET", "/v.bin", &[], b"").await;
+    assert!(g.body == body, "intact body differs");
+    let hex = ferovault_store::Hash::of(&body).to_hex();
+    let path = w.s.store.root().join("blobs").join(&hex[..2]).join(&hex);
+    let good = std::fs::read(&path).unwrap();
+    for at in [good.len() / 2, good.len() - 1] {
+        let mut bad = good.clone();
+        bad[at] ^= 0x55;
+        std::fs::write(&path, &bad).unwrap();
+        let r = get(
+            w.s.proxy.addr(),
+            "localhost",
+            w.site.port,
+            &w.s.interception,
+            "GET",
+            "/v.bin",
+            &[],
+            b"",
+        )
+        .await;
+        assert!(
+            r.is_err(),
+            "a damaged body (byte {at}) replayed as complete"
+        );
+    }
+    std::fs::write(&path, &good).unwrap();
+    quiet(&w);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn large_request_bodies_go_live_in_archive_first() {
     let w = world(&[("/upload", Resp2::new("text/plain", "stored"))], |c| {
         c.max_request_body = 16
