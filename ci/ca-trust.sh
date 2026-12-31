@@ -5,7 +5,8 @@
 # End-to-end certificate trust check for CI (step 1d): a new CA is not
 # trusted; after installing it the operating system and Chrome trust a leaf;
 # after removing it they no longer do. Needs administrator rights (sudo on
-# Linux and macOS; the Windows runner is elevated already). It changes the
+# Linux; the Windows runner is elevated already). On macOS only the
+# untrusted half runs; see below. It changes the
 # runner's certificate stores, so do not run it on your own machine.
 
 set -euo pipefail
@@ -58,19 +59,21 @@ $out"
   fi
 }
 
-if [ "$RUNNER_OS" = macOS ]; then
-  # Admin trust settings need an authorization that macOS asks for in a
-  # dialog, even as root; without a user it waits forever. Allow it on
-  # this throwaway runner only. The setup wizard runs with a user, who
-  # sees the dialog.
-  check "macOS version" sw_vers
-  check "allow admin trust settings without a dialog" \
-    sudo security authorizationdb write com.apple.trust-settings.admin allow
-fi
-
 check "create CA" "$bin" init "$data" "$secret"
 check "new CA not trusted by the OS" "$bin" os-verify "$data" "$secret" untrusted
 check "new CA not trusted by Chrome" "$bin" browser "$data" "$secret" untrusted
+
+if [ "$RUNNER_OS" = macOS ]; then
+  # Since macOS 11, trusting a root needs an approval in a dialog, even as
+  # root, and the runner has no user to give it. Apple's only unattended
+  # way is an MDM profile, and the known authorizationdb bypass is refused
+  # on current runners (errAuthorizationDenied). So install and trust are
+  # checked by hand on a Mac (docs/ca-macos-check.md); the command lines
+  # and the "stored but not approved" case are covered by tests/trust.rs.
+  check "macOS version" sw_vers
+  echo "::warning title=certificate trust (macOS)::install and trust not checked here: macOS needs an approval in a dialog. See docs/ca-macos-check.md."
+  exit 0
+fi
 
 check "install in the system store" ${sudo[@]+"${sudo[@]}"} "$bin" install "$cert" system
 check "system store has it" "$bin" status "$cert" system

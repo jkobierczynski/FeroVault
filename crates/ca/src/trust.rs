@@ -15,7 +15,12 @@
 //!
 //! Machine and system stores need administrator rights. The user stores on
 //! Windows and macOS ask the user to confirm in a dialog, so they are not
-//! for unattended use. The NSS tool can be set with `FEROVAULT_CERTUTIL`,
+//! for unattended use. On macOS 11 and later every root, also in the System
+//! keychain, needs an approval in a dialog; without a logged-in user the
+//! `security` command waits for it. Apple's only unattended way is an MDM
+//! configuration profile. [`Store::install`] reads the trust settings back
+//! and returns [`Error::ApprovalNeeded`] if the certificate is stored but
+//! not trusted. The NSS tool can be set with `FEROVAULT_CERTUTIL`,
 //! which matters on Windows, where `certutil` is Microsoft's tool.
 //!
 //! All commands go through a [`Runner`], so tests can check them without
@@ -271,6 +276,24 @@ impl Store {
                         a.push(path_string(keychain));
                         a.push(f);
                         run_ok(r, "security", &a)?;
+                        // Since macOS 11 trust needs an approval in a dialog.
+                        // Without one the command can still exit 0 and leave
+                        // the certificate stored but not trusted, so read
+                        // the trust settings back.
+                        let mut d = strings(&["dump-trust-settings"]);
+                        if *admin {
+                            d.push("-d".into());
+                        }
+                        let out = r.run("security", &d)?;
+                        let trusted = out.success
+                            && out.stdout.lines().any(|l| {
+                                l.split_once(':').is_some_and(|(k, v)| {
+                                    k.trim().starts_with("Cert ") && v.trim() == cert.name()
+                                })
+                            });
+                        if !trusted {
+                            return Err(Error::ApprovalNeeded(self.to_string()));
+                        }
                     }
                     Store::Nss { dir, create } => {
                         let tool = nss_tool();
