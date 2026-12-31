@@ -7,14 +7,16 @@
 //! Everything here can be rebuilt from the manifests and blob files
 //! (step 1b); the index exists to make lookups fast.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::files::Location;
+use crate::log::Record;
 use crate::{CaptureId, CaptureInfo, Error, ExchangeRef, Hash, Manifest, Result, Stats};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE blobs (
@@ -56,6 +58,20 @@ CREATE TABLE exchanges (
 CREATE INDEX exchanges_url ON exchanges(url, method);
 ";
 
+/// Added in schema 2: where the capture log stands. `seq` records are in
+/// the log once the last operation's record (`pending_*`) is appended.
+const SCHEMA_2: &str = "
+CREATE TABLE log_state (
+    id             INTEGER PRIMARY KEY CHECK (id = 1),
+    generation     INTEGER NOT NULL,
+    seq            INTEGER NOT NULL,
+    pending_kind   INTEGER,
+    pending_id     INTEGER,
+    pending_hash   BLOB
+);
+INSERT INTO log_state (id, generation, seq) VALUES (1, 0, 0);
+";
+
 pub(crate) fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
     // WAL with full sync: a committed transaction survives a power cut.
@@ -64,9 +80,13 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     db.busy_timeout(std::time::Duration::from_secs(10))?;
     let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match v {
-        0 => {
+        0 | 1 => {
             let tx = db.unchecked_transaction()?;
-            tx.execute_batch(SCHEMA)?;
+            if v == 0 {
+                tx.execute_batch(SCHEMA)?;
+            }
+            // From 1: generation 0 has no log yet, so open writes one.
+            tx.execute_batch(SCHEMA_2)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -166,15 +186,18 @@ pub(crate) fn packs(db: &Connection) -> Result<Vec<(u64, u64)>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Insert a capture. `id` is given when rebuilding; otherwise SQLite
+/// picks the next one, never reusing a deleted id.
 pub(crate) fn insert_capture(
     tx: &Transaction<'_>,
+    id: Option<CaptureId>,
     m: &Manifest,
     manifest_hash: &Hash,
     uses: &[Hash],
 ) -> Result<CaptureId> {
     tx.execute(
-        "INSERT INTO captures (manifest, page_url, captured_at) VALUES (?1, ?2, ?3)",
-        params![manifest_hash.as_bytes(), m.page_url, m.captured_at],
+        "INSERT INTO captures (id, manifest, page_url, captured_at) VALUES (?1, ?2, ?3, ?4)",
+        params![id, manifest_hash.as_bytes(), m.page_url, m.captured_at],
     )?;
     let id = tx.last_insert_rowid();
     {
@@ -332,5 +355,212 @@ pub(crate) fn stats(db: &Connection) -> Result<Stats> {
         stored_bytes: u64_col(stored),
         raw_bytes: u64_col(raw),
         unreferenced: u64_col(unref),
+        dead_pack_bytes: 0,
     })
+}
+
+/// The log position the index expects.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LogState {
+    pub generation: u64,
+    pub seq: u64,
+    pub pending: Option<Record>,
+}
+
+pub(crate) fn log_state(db: &Connection) -> Result<LogState> {
+    let (generation, seq, kind, id, h): (i64, i64, Option<u8>, Option<i64>, Option<Vec<u8>>) = db
+        .query_row(
+        "SELECT generation, seq, pending_kind, pending_id, pending_hash FROM log_state",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let pending = match (kind, id) {
+        (Some(k), Some(id)) => Some(Record::from_parts(k, id, opt_hash_col(h)?)?),
+        _ => None,
+    };
+    Ok(LogState {
+        generation: u64_col(generation),
+        seq: u64_col(seq),
+        pending,
+    })
+}
+
+pub(crate) fn set_log_state(db: &Connection, s: LogState) -> Result<()> {
+    let (k, id, h) = match s.pending.map(|r| r.parts()) {
+        Some((k, id, h)) => (Some(k), Some(id), h.map(|h| h.as_bytes().to_vec())),
+        None => (None, None, None),
+    };
+    db.execute(
+        "UPDATE log_state SET generation = ?1, seq = ?2, pending_kind = ?3, pending_id = ?4,
+         pending_hash = ?5",
+        params![s.generation as i64, s.seq as i64, k, id, h],
+    )?;
+    Ok(())
+}
+
+/// Record that this transaction's operation is the next log record.
+pub(crate) fn log_next(tx: &Transaction<'_>, rec: Record) -> Result<()> {
+    let mut s = log_state(tx)?;
+    s.seq += 1;
+    s.pending = Some(rec);
+    set_log_state(tx, s)
+}
+
+/// Live captures and their manifests, as the log should list them.
+pub(crate) fn live(db: &Connection) -> Result<BTreeMap<CaptureId, Hash>> {
+    let mut st = db.prepare("SELECT id, manifest FROM captures")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, hash_col(r.get(1)?)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Make sure SQLite never hands out an id at or below `max`.
+pub(crate) fn reserve_ids(tx: &Transaction<'_>, max: CaptureId) -> Result<()> {
+    if max <= 0 {
+        return Ok(());
+    }
+    let n = tx.execute(
+        "UPDATE sqlite_sequence SET seq = max(seq, ?1) WHERE name = 'captures'",
+        [max],
+    )?;
+    if n == 0 {
+        tx.execute(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('captures', ?1)",
+            [max],
+        )?;
+    }
+    Ok(())
+}
+
+/// Blob rows with their full description.
+#[derive(Clone, Debug)]
+pub(crate) struct BlobRow {
+    pub hash: Hash,
+    pub loc: Location,
+    pub stored: u64,
+    pub refcount: u64,
+}
+
+fn blob_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlobRow> {
+    let pack: Option<i64> = r.get(1)?;
+    let off: Option<i64> = r.get(2)?;
+    Ok(BlobRow {
+        hash: hash_col(r.get(0)?)?,
+        loc: match (pack, off) {
+            (Some(id), Some(o)) => Location::Pack {
+                id: u64_col(id),
+                offset: u64_col(o),
+            },
+            _ => Location::Loose,
+        },
+        stored: u64_col(r.get(3)?),
+        refcount: u64_col(r.get(4)?),
+    })
+}
+
+pub(crate) fn unreferenced(db: &Connection) -> Result<Vec<BlobRow>> {
+    let mut st = db
+        .prepare("SELECT hash, pack, offset, stored_len, refcount FROM blobs WHERE refcount = 0")?;
+    let rows = st.query_map([], blob_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn blobs_in_pack(db: &Connection, id: u64) -> Result<Vec<BlobRow>> {
+    let mut st = db.prepare(
+        "SELECT hash, pack, offset, stored_len, refcount FROM blobs WHERE pack = ?1
+         ORDER BY offset",
+    )?;
+    let rows = st.query_map([id as i64], blob_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn blob_rows(db: &Connection, hashes: &[Hash]) -> Result<Vec<BlobRow>> {
+    let mut st =
+        db.prepare("SELECT hash, pack, offset, stored_len, refcount FROM blobs WHERE hash = ?1")?;
+    let mut out = Vec::with_capacity(hashes.len());
+    for h in hashes {
+        if let Some(r) = st.query_row([h.as_bytes()], blob_row).optional()? {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+/// Live bytes per pack: (id, committed length, sum of indexed entries).
+pub(crate) fn pack_usage(db: &Connection) -> Result<Vec<(u64, u64, u64)>> {
+    let mut st = db.prepare(
+        "SELECT p.id, p.committed_len, coalesce(sum(b.stored_len), 0)
+         FROM packs p LEFT JOIN blobs b ON b.pack = p.id
+         GROUP BY p.id ORDER BY p.id",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok((u64_col(r.get(0)?), u64_col(r.get(1)?), u64_col(r.get(2)?)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn move_blob(tx: &Transaction<'_>, h: &Hash, id: u64, offset: u64) -> Result<()> {
+    tx.execute(
+        "UPDATE blobs SET pack = ?2, offset = ?3 WHERE hash = ?1",
+        params![h.as_bytes(), id as i64, offset as i64],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn forget_pack(tx: &Transaction<'_>, id: u64) -> Result<()> {
+    tx.execute("DELETE FROM packs WHERE id = ?1", [id as i64])?;
+    Ok(())
+}
+
+pub(crate) fn has_loose(db: &Connection, h: &Hash) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT 1 FROM blobs WHERE hash = ?1 AND pack IS NULL",
+            [h.as_bytes()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// The index content that does not depend on where blobs happen to be
+/// stored, in a fixed order. Two indexes of the same store state give the
+/// same dump.
+pub(crate) fn logical_dump(db: &Connection) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let queries = [
+        "SELECT 'capture', id, hex(manifest), page_url, captured_at FROM captures ORDER BY id",
+        "SELECT 'ref', capture, hex(hash) FROM refs ORDER BY capture, hash",
+        "SELECT 'exchange', capture, seq, method, url, hex(request_body), status,
+                hex(response_body) FROM exchanges ORDER BY capture, seq",
+        "SELECT 'blob', hex(hash), stored_len, raw_len, codec, refcount, pack IS NULL
+         FROM blobs WHERE refcount > 0 ORDER BY hash",
+        "SELECT 'next id', seq FROM sqlite_sequence WHERE name = 'captures'",
+    ];
+    for q in queries {
+        let mut st = db.prepare(q)?;
+        let n = st.column_count();
+        let rows = st.query_map([], |r| {
+            let mut s = String::new();
+            for i in 0..n {
+                let v: rusqlite::types::Value = r.get(i)?;
+                s.push_str(&format!("{v:?} "));
+            }
+            Ok(s)
+        })?;
+        for r in rows {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
+/// The highest capture id SQLite has handed out.
+pub(crate) fn max_id(db: &Connection) -> Result<Option<CaptureId>> {
+    Ok(db
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'captures'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
 }

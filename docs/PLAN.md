@@ -85,7 +85,7 @@ The spike is meant to be thrown away. Its value is in the findings: which
 matching rules are really needed, how HTTP/2 and WebSockets behave, and
 which sites cannot work.
 
-Status: 0a and 0b are done. The spike's results are in
+Status: phase 0, 1a and 1b are done. The spike's results are in
 [spike-0b-findings.md](spike-0b-findings.md). The changes they caused are
 built into steps 1e, 1f, 2a and 2c below.
 
@@ -96,7 +96,7 @@ Exit test from the design: a marked page opens with the network off.
 | Step | Size | Work | Done when |
 | --- | --- | --- | --- |
 | 1a | M | `store`: content-addressed blobs (BLAKE3, zstd when smaller), pack files for small blobs, manifests stored as blobs, SQLite index, refcounts, crash-safe write order (blob, then manifest, then index) | Property tests: write, read, delete, crash at any point leaves a consistent store |
-| 1b | S | `store`: rebuild index from manifests; mark-and-sweep GC; pack compaction | A deleted index is rebuilt to the same state; freed bytes match the "freed if deleted" figure |
+| 1b | S | `store`: rebuild index from the capture log and manifests; mark-and-sweep GC; pack compaction | A deleted index is rebuilt to the same state; freed bytes match the "freed if deleted" figure |
 | 1c | S | `urlnorm`: normalisation, wildcards (`*`, `**`, `re:`), tracking and cache-buster parameter lists | Table-driven tests plus a fuzz target |
 | 1d | M | `ca`: CA generation at install, encrypted key at rest, leaf cache, certificate-store install and remove on Windows, Linux (system store and NSS), macOS Keychain, Firefox check | Browser on each OS trusts a leaf; uninstall removes the CA |
 | 1e0 | S | hudsucker patch: a hook that lets the handler refuse a `CONNECT` tunnel for a protocol other than HTTP or TLS, offered upstream and carried as a patch (`[patch.crates-io]`) until released | Test: offline, a non-TLS protocol after `CONNECT` never reaches a local listener |

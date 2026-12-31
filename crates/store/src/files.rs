@@ -190,8 +190,15 @@ impl ActivePack {
     }
 }
 
-/// Read and verify a packed blob.
-pub(crate) fn read_packed(root: &Path, h: &Hash, id: u64, offset: u64) -> Result<Vec<u8>> {
+/// A packed entry as stored, after checking that it decodes to its hash.
+pub(crate) struct RawEntry {
+    pub codec: Codec,
+    pub raw_len: u64,
+    pub data: Vec<u8>,
+}
+
+/// Read and verify a packed entry without decoding it for the caller.
+pub(crate) fn read_packed_raw(root: &Path, h: &Hash, id: u64, offset: u64) -> Result<RawEntry> {
     let mut f = match File::open(pack_path(root, id)) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -203,17 +210,126 @@ pub(crate) fn read_packed(root: &Path, h: &Hash, id: u64, offset: u64) -> Result
     let mut head = [0u8; ENTRY_HEADER as usize];
     f.read_exact(&mut head)
         .map_err(|_| Error::Corrupt(format!("pack {id}: entry at {offset} is cut off")))?;
-    if &head[..4] != ENTRY_MAGIC || &head[4..36] != h.as_bytes() {
+    let Some(e) = parse_entry_header(&head) else {
+        return Err(Error::Corrupt(format!("pack {id}: no entry at {offset}")));
+    };
+    if e.hash != *h {
         return Err(Error::Corrupt(format!(
             "pack {id}: no entry for {h} at {offset}"
         )));
     }
-    let codec = Codec::from_u8(head[36])?;
-    let raw_len = u64::from_le_bytes(head[37..45].try_into().expect("8 bytes"));
-    let stored = u64::from_le_bytes(head[45..53].try_into().expect("8 bytes"));
+    let codec = Codec::from_u8(e.codec)?;
     let mut data =
-        vec![0u8; usize::try_from(stored).map_err(|_| Error::Corrupt("entry too large".into()))?];
+        vec![0u8; usize::try_from(e.stored).map_err(|_| Error::Corrupt("entry too large".into()))?];
     f.read_exact(&mut data)
         .map_err(|_| Error::Corrupt(format!("pack {id}: entry at {offset} is cut off")))?;
-    verify(h, codec::decode(codec, data, raw_len)?)
+    verify(h, codec::decode(codec, data.clone(), e.raw_len)?)?;
+    Ok(RawEntry {
+        codec,
+        raw_len: e.raw_len,
+        data,
+    })
+}
+
+/// Read and verify a packed blob.
+pub(crate) fn read_packed(root: &Path, h: &Hash, id: u64, offset: u64) -> Result<Vec<u8>> {
+    let e = read_packed_raw(root, h, id, offset)?;
+    codec::decode(e.codec, e.data, e.raw_len)
+}
+
+struct EntryHeader {
+    hash: Hash,
+    codec: u8,
+    raw_len: u64,
+    stored: u64,
+}
+
+fn parse_entry_header(head: &[u8]) -> Option<EntryHeader> {
+    if &head[..4] != ENTRY_MAGIC {
+        return None;
+    }
+    Some(EntryHeader {
+        hash: Hash::from_slice(&head[4..36])?,
+        codec: head[36],
+        raw_len: u64::from_le_bytes(head[37..45].try_into().ok()?),
+        stored: u64::from_le_bytes(head[45..53].try_into().ok()?),
+    })
+}
+
+/// An entry found by [`scan_pack`]. Its content is not verified yet.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScannedEntry {
+    pub hash: Hash,
+    pub offset: u64,
+    /// Header and data.
+    pub len: u64,
+    pub raw_len: u64,
+    pub codec: u8,
+}
+
+/// Walk a pack's entry headers. Returns the entries and the end of the
+/// last complete one; anything after that is a torn or damaged tail.
+pub(crate) fn scan_pack(root: &Path, id: u64) -> Result<(Vec<ScannedEntry>, u64)> {
+    let mut f = File::open(pack_path(root, id))?;
+    let size = f.metadata()?.len();
+    let mut magic = [0u8; PACK_MAGIC.len()];
+    if f.read_exact(&mut magic).is_err() || &magic != PACK_MAGIC {
+        return Ok((Vec::new(), 0));
+    }
+    let mut out = Vec::new();
+    let mut pos = PACK_MAGIC.len() as u64;
+    let mut head = [0u8; ENTRY_HEADER as usize];
+    while pos + ENTRY_HEADER <= size {
+        f.seek(SeekFrom::Start(pos))?;
+        f.read_exact(&mut head)?;
+        let Some(e) = parse_entry_header(&head) else {
+            break;
+        };
+        let Some(end) = (pos + ENTRY_HEADER).checked_add(e.stored) else {
+            break;
+        };
+        if end > size {
+            break;
+        }
+        out.push(ScannedEntry {
+            hash: e.hash,
+            offset: pos,
+            len: end - pos,
+            raw_len: e.raw_len,
+            codec: e.codec,
+        });
+        pos = end;
+    }
+    Ok((out, pos))
+}
+
+/// Header facts of a loose blob, after reading and verifying it.
+pub(crate) fn inspect_loose(root: &Path, h: &Hash) -> Result<(u64, u64, u8)> {
+    let path = loose_path(root, h);
+    let buf = fs::read(&path)?;
+    if buf.len() < LOOSE_HEADER as usize || &buf[..4] != LOOSE_MAGIC {
+        return Err(Error::Corrupt(format!("loose blob {h}: bad header")));
+    }
+    let codec = buf[4];
+    let raw_len = u64::from_le_bytes(buf[5..13].try_into().expect("8 bytes"));
+    read_loose(root, h)?;
+    Ok((buf.len() as u64, raw_len, codec))
+}
+
+/// Every loose blob file, by hash. Files with other names are ignored.
+pub(crate) fn list_loose(root: &Path) -> Result<Vec<Hash>> {
+    let mut out = Vec::new();
+    for dir in fs::read_dir(root.join("blobs"))? {
+        let dir = dir?;
+        if !dir.file_type()?.is_dir() {
+            continue;
+        }
+        for f in fs::read_dir(dir.path())? {
+            let f = f?;
+            if let Some(h) = f.file_name().to_str().and_then(|n| n.parse::<Hash>().ok()) {
+                out.push(h);
+            }
+        }
+    }
+    Ok(out)
 }
