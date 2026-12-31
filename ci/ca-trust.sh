@@ -26,20 +26,43 @@ case "$RUNNER_OS" in
   *) sudo=() ;;
 esac
 
-# Run a check; on failure, write its output as an annotation and stop.
+log="$tmp/check.log"
+
+# Run a check with a time limit; on failure or timeout, write its output as
+# an annotation and stop. (macOS has no `timeout`, and its bash is 3.2.)
 check() {
   local what=$1
   shift
+  echo "running: $what"
+  "$@" >"$log" 2>&1 &
+  local pid=$!
+  (sleep 180 && kill -9 "$pid") >/dev/null 2>&1 &
+  local watcher=$!
+  local rc=0
+  wait "$pid" || rc=$?
+  kill "$watcher" >/dev/null 2>&1 || true
+  wait "$watcher" 2>/dev/null || true
   local out
-  if out=$("$@" 2>&1); then
+  out=$(cat "$log")
+  if [ "$rc" -eq 0 ]; then
     echo "ok: $what: $out"
   else
+    [ "$rc" -eq 137 ] && out="timed out after 180 s (a dialog waiting for input?)
+$out"
     echo "$out"
     printf '::error title=certificate trust (%s): %s::%s\n' "$RUNNER_OS" "$what" \
       "$(printf '%s' "$out" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
     exit 1
   fi
 }
+
+if [ "$RUNNER_OS" = macOS ]; then
+  # Admin trust settings need an authorization that macOS asks for in a
+  # dialog, even as root; without a user it waits forever. Allow it on
+  # this throwaway runner only. The setup wizard runs with a user, who
+  # sees the dialog.
+  sudo security authorizationdb write com.apple.trust-settings.admin allow
+fi
 
 check "create CA" "$bin" init "$data" "$secret"
 check "new CA not trusted by the OS" "$bin" os-verify "$data" "$secret" untrusted
