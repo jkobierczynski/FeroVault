@@ -10,7 +10,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use ferovault_store::{Exchange, Manifest, Store, StoreOptions};
+use ferovault_store::{Exchange, GcOptions, Manifest, Store, StoreOptions};
 
 const CHILD_ENV: &str = "FEROVAULT_STORE_CHILD";
 
@@ -64,6 +64,10 @@ fn writer_child() {
                 store.delete(caps[caps.len() / 2].id).unwrap();
             }
         }
+        // And compaction.
+        if i.is_multiple_of(7) {
+            store.gc(&GcOptions::thorough()).unwrap();
+        }
     }
 }
 
@@ -88,6 +92,18 @@ fn survives_kill() {
         let report = store.check().unwrap();
         assert!(report.is_ok(), "round {round}: {:#?}", report.problems);
         seen = seen.max(report.captures);
+        // The recovered index can be rebuilt from the files.
+        let want = store.logical_dump().unwrap();
+        drop(store);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.path().join(format!("index.sqlite{ext}")));
+        }
+        let store = Store::open_with(dir.path(), opts()).unwrap();
+        assert_eq!(store.logical_dump().unwrap(), want, "round {round}");
+        assert!(
+            store.check().unwrap().is_ok(),
+            "round {round}: after rebuild"
+        );
     }
     assert!(seen > 0, "the writer never committed anything");
 }

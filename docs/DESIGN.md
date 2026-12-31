@@ -227,6 +227,7 @@ Steps 4 and 5 run when you open a comparison or when a rule asks for them.
 
 - **Blobs.** Response bodies, named by their BLAKE3 hash and compressed with zstd where that helps. Small files are packed together to avoid millions of tiny files.
 - **Manifests.** One record per capture: URLs, headers, times, rule, and the hashes it needs. Manifests are stored as blobs too, so the index can be rebuilt from them.
+- **Capture log.** An append-only file lists every capture added and deleted. Manifests alone cannot say which captures are live, because a deleted capture's manifest can stay in a pack file until compaction. A rebuild replays the log, then reads the manifests.
 - **Index.** SQLite for URLs, captures, rules and jobs, plus a full-text search index.
 
 WARC is the standard archive format, but deleting one page from a WARC file means rewriting the file. Because space management is a core requirement, WARC and its packaged form WACZ are used for import and export only. For export, [Wacksy](https://blogs.bodleian.ox.ac.uk/archivesandmanuscripts/2025/12/17/introducing-wacksy-a-library-for-writing-wacz-collections/) writes WACZ from Rust. Its authors call it experimental, so exports need checking against a second tool.

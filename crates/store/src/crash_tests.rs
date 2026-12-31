@@ -70,6 +70,8 @@ fn workload(store: &Store) -> Result<()> {
     let a = capture(store, A.0, A.1)?;
     let b = capture(store, B.0, B.1)?;
     store.delete(a)?;
+    // Repacks, and rewrites the log (a's two records are dead).
+    store.gc(&GcOptions::thorough())?;
     capture(store, C.0, C.1)?;
     store.delete(b)?;
     // An abandoned batch: its blobs must never become visible.
@@ -77,7 +79,36 @@ fn workload(store: &Store) -> Result<()> {
     batch.put(b"abandoned")?;
     drop(batch);
     capture(store, A.0, A.1)?;
+    store.gc(&GcOptions::thorough())?;
     Ok(())
+}
+
+/// Rebuild the index both ways (forced, and from a deleted index file)
+/// and compare with the index as recovery left it.
+fn assert_rebuilds_same(root: &Path, ctx: &str) -> Store {
+    let store = Store::open_with(root, opts()).unwrap();
+    let want = store.logical_dump().unwrap();
+    drop(store);
+
+    let store = Store::rebuild_index(root, opts()).unwrap();
+    let rep = store.rebuild_report().unwrap();
+    assert!(rep.problems.is_empty(), "{ctx}: {:#?}", rep.problems);
+    assert_eq!(store.logical_dump().unwrap(), want, "{ctx}: forced rebuild");
+    assert_consistent(&store, &format!("{ctx}, forced rebuild"));
+    drop(store);
+
+    for ext in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(root.join(format!("index.sqlite{ext}")));
+    }
+    let store = Store::open_with(root, opts()).unwrap();
+    assert!(store.rebuild_report().is_some(), "{ctx}: no rebuild");
+    assert_eq!(
+        store.logical_dump().unwrap(),
+        want,
+        "{ctx}: rebuild from nothing"
+    );
+    assert_consistent(&store, &format!("{ctx}, rebuild from nothing"));
+    store
 }
 
 /// Every surviving capture still has exactly its own bodies.
@@ -104,6 +135,15 @@ fn assert_consistent(store: &Store, ctx: &str) {
         0,
         "{ctx}: temporary files left"
     );
+}
+
+/// Loose files the index does not know.
+fn orphan_loose(store: &Store) -> usize {
+    files::list_loose(store.root())
+        .unwrap()
+        .into_iter()
+        .filter(|h| !store.contains(h).unwrap())
+        .count()
 }
 
 fn temp_files(dir: &Path) -> usize {
@@ -146,14 +186,18 @@ fn crash_at_every_step() {
     workload(&store).unwrap();
     drop(store);
     let total = calls.load(Ordering::SeqCst);
-    assert!(total > 20, "only {total} fail points");
+    assert!(total > 40, "only {total} fail points");
 
     for k in 0..total {
         let dir = tempfile::tempdir().unwrap();
         let n = Arc::new(AtomicUsize::new(0));
         let n2 = n.clone();
-        let store = Store::open_failing(dir.path(), opts(), move |_| {
-            n2.fetch_add(1, Ordering::SeqCst) == k
+        let store = Store::open_failing(dir.path(), opts(), move |p| {
+            let hit = n2.fetch_add(1, Ordering::SeqCst) == k;
+            if hit {
+                eprintln!("crash at {k}: {p:?}");
+            }
+            hit
         })
         .unwrap();
         let r = workload(&store);
@@ -161,10 +205,17 @@ fn crash_at_every_step() {
         drop(store);
 
         let store = Store::open_with(dir.path(), opts()).unwrap();
-        assert_consistent(&store, &format!("after crash at step {k}"));
+        let ctx = format!("after crash at step {k}");
+        assert_consistent(&store, &ctx);
+        drop(store);
+        let store = assert_rebuilds_same(dir.path(), &ctx);
         // The recovered store keeps working.
         workload(&store).unwrap();
         assert_consistent(&store, &format!("workload after crash at step {k}"));
+        // And after a thorough GC nothing dead is left.
+        let s = store.stats().unwrap();
+        assert_eq!((s.unreferenced, s.dead_pack_bytes), (0, 0), "{ctx}: {s:?}");
+        assert_eq!(orphan_loose(&store), 0, "{ctx}");
     }
 }
 

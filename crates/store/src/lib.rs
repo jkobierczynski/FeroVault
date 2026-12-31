@@ -11,6 +11,7 @@
 //! <root>/index.sqlite        captures, exchanges, blob locations, refcounts
 //! <root>/blobs/ab/<hash>     loose blobs (at least `pack_threshold` bytes stored)
 //! <root>/packs/<id>.pack     small blobs, appended
+//! <root>/captures.log        every capture added and deleted
 //! ```
 //!
 //! # Write order
@@ -19,18 +20,28 @@
 //! [`Batch::commit`] writes the manifest blob, makes every file durable, and
 //! only then records it all in one SQLite transaction. The index never
 //! points at data that is not on disk. A crash before the commit leaves
-//! only unreferenced files, which garbage collection (step 1b) removes.
+//! only unreferenced files, which [`Store::gc`] removes.
 //!
 //! Deleting a capture lowers reference counts in one transaction. Blobs
 //! that no capture needs any more are removed from the index; loose files
-//! are unlinked straight after, and pack space is reclaimed by compaction
-//! (step 1b).
+//! are unlinked straight after, and pack space is reclaimed by
+//! [`Store::gc`].
+//!
+//! # Recovery
+//!
+//! `captures.log` lists every capture added and deleted (see the `log`
+//! module). If `index.sqlite` is lost, opening the store rebuilds it from
+//! the log, the manifests and the blob files; [`Store::rebuild_index`]
+//! does the same for an index that is damaged.
 
 mod codec;
 mod files;
+mod gc;
 mod hash;
 mod index;
+mod log;
 mod manifest;
+mod rebuild;
 
 #[cfg(test)]
 mod crash_tests;
@@ -42,10 +53,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
 
+pub use gc::{GcOptions, GcReport};
 pub use hash::{Hash, ParseHashError};
 pub use manifest::{Attachment, Exchange, Header, HeaderValue, MANIFEST_VERSION, Manifest};
+pub use rebuild::RebuildReport;
 
 use files::{ActivePack, Location};
+use log::{Log, Record};
 
 /// Store errors.
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +135,12 @@ struct Inner {
     pack: Mutex<PackWriter>,
     /// Blobs that an open batch is using. Deletion never removes them.
     pins: Mutex<HashMap<Hash, u32>>,
+    /// Packs holding entries of open batches. Compaction leaves them alone.
+    batch_packs: Mutex<HashMap<u64, u32>>,
+    /// The capture log. Locked only while `db` is locked. `None` after a
+    /// failed append: the store refuses changes until it is reopened.
+    log: Mutex<Option<Log>>,
+    rebuilt: Option<RebuildReport>,
     fail: Fail,
     _lock: File,
 }
@@ -128,6 +148,52 @@ struct Inner {
 struct PackWriter {
     active: Option<ActivePack>,
     next_id: u64,
+}
+
+impl PackWriter {
+    /// Append an entry, starting a new pack when needed. Returns the pack,
+    /// the entry offset and the pack's new end.
+    fn append(
+        &mut self,
+        root: &Path,
+        opts: &StoreOptions,
+        h: &Hash,
+        enc: &codec::Encoded<'_>,
+        raw: u64,
+        fail: &Fail,
+    ) -> Result<(u64, u64, u64)> {
+        if self.active.as_ref().is_none_or(|p| p.len >= opts.pack_max) {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.active = Some(ActivePack::create(root, id)?);
+        }
+        let p = self.active.as_mut().expect("active pack");
+        match p.append(h, enc, raw, fail) {
+            Ok(offset) => Ok((p.id, offset, p.len)),
+            Err(e) => {
+                // Part of the entry may be in the file, so later offsets
+                // would be wrong. Start a new pack; the torn tail is past
+                // the committed length and cut off at the next open.
+                self.active = None;
+                Err(e)
+            }
+        }
+    }
+
+    /// fsync the given packs.
+    fn sync(&self, root: &Path, ids: impl Iterator<Item = u64>) -> Result<()> {
+        for id in ids {
+            match &self.active {
+                Some(p) if p.id == id => p.file.sync_data()?,
+                // Windows needs write access to flush a file.
+                _ => fs::OpenOptions::new()
+                    .write(true)
+                    .open(files::pack_path(root, id))?
+                    .sync_all()?,
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One capture as listed in the index.
@@ -187,6 +253,19 @@ pub struct Stats {
     pub raw_bytes: u64,
     /// Blobs in the index that no capture needs.
     pub unreferenced: u64,
+    /// Pack bytes that no index entry points at, reclaimable by
+    /// [`Store::gc`].
+    pub dead_pack_bytes: u64,
+}
+
+/// Disk space of a set of captures, as the console shows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sizes {
+    /// Stored bytes of everything the captures need.
+    pub total: u64,
+    /// Stored bytes that deleting the captures would free: blobs that no
+    /// other capture uses.
+    pub freed_if_deleted: u64,
 }
 
 /// Result of [`Store::check`].
@@ -215,10 +294,22 @@ impl Store {
 
     /// Open with explicit options.
     pub fn open_with(root: impl AsRef<Path>, opts: StoreOptions) -> Result<Self> {
-        Self::open_inner(root.as_ref(), opts, Fail::default())
+        Self::open_inner(root.as_ref(), opts, Fail::default(), false)
     }
 
-    fn open_inner(root: &Path, opts: StoreOptions, fail: Fail) -> Result<Self> {
+    /// Set the index aside as `index.sqlite.old` and build a new one from
+    /// the capture log, the manifests and the blob files. Use it when the
+    /// index is damaged. [`Store::rebuild_report`] says what was found.
+    pub fn rebuild_index(root: impl AsRef<Path>, opts: StoreOptions) -> Result<Self> {
+        Self::open_inner(root.as_ref(), opts, Fail::default(), true)
+    }
+
+    fn open_inner(
+        root: &Path,
+        opts: StoreOptions,
+        fail: Fail,
+        force_rebuild: bool,
+    ) -> Result<Self> {
         if opts.pack_threshold == 0 || opts.pack_max <= files::PACK_MAGIC.len() as u64 {
             return Err(Error::Invalid("pack sizes too small".into()));
         }
@@ -230,9 +321,48 @@ impl Store {
             Err(fs::TryLockError::WouldBlock) => return Err(Error::Locked(root.to_path_buf())),
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
-        let db = index::open(&root.join("index.sqlite"))?;
+        let index_path = root.join("index.sqlite");
+        if force_rebuild {
+            for ext in ["", "-wal", "-shm"] {
+                let from = PathBuf::from(format!("{}{ext}", index_path.display()));
+                let to = PathBuf::from(format!("{}.old{ext}", index_path.display()));
+                let _ = fs::remove_file(&to);
+                if from.exists() {
+                    fs::rename(&from, &to)?;
+                }
+            }
+        }
+        let have_index = fs::metadata(&index_path).is_ok_and(|m| m.len() > 0);
+        let mut rebuilt = None;
+        let db = if have_index {
+            let db = index::open(&index_path)?;
+            // Fail points are for the operations tests drive, not recovery.
+            reconcile_log(root, &db, &Fail::default())?;
+            db
+        } else {
+            for ext in ["", "-wal", "-shm", "-journal"] {
+                let p = PathBuf::from(format!("{}{ext}", index_path.display()));
+                if p.exists() {
+                    fs::remove_file(p)?;
+                }
+            }
+            if log::path(root).exists() {
+                rebuilt = Some(rebuild::rebuild(root)?);
+            } else {
+                if has_data(root)? {
+                    return Err(Error::Corrupt(
+                        "the index and the capture log are both missing, but blob files exist"
+                            .into(),
+                    ));
+                }
+                log::rewrite(root, 1, &BTreeMap::new(), None, &Fail::default())?;
+                rebuild::rebuild(root)?;
+            }
+            index::open(&index_path)?
+        };
         let pack = recover_packs(root, &db, &opts)?;
         remove_temp_files(&root.join("blobs"))?;
+        let log = Log::open(root)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 root: root.to_path_buf(),
@@ -240,6 +370,9 @@ impl Store {
                 db: Mutex::new(db),
                 pack: Mutex::new(pack),
                 pins: Mutex::new(HashMap::new()),
+                batch_packs: Mutex::new(HashMap::new()),
+                log: Mutex::new(Some(log)),
+                rebuilt,
                 fail,
                 _lock: lock,
             }),
@@ -249,6 +382,11 @@ impl Store {
     /// The directory the store lives in.
     pub fn root(&self) -> &Path {
         &self.inner.root
+    }
+
+    /// What the index rebuild found, if this open rebuilt the index.
+    pub fn rebuild_report(&self) -> Option<&RebuildReport> {
+        self.inner.rebuilt.as_ref()
     }
 
     /// Start writing a capture.
@@ -264,16 +402,29 @@ impl Store {
 
     /// Read a blob and check it against its hash.
     pub fn get(&self, h: &Hash) -> Result<Vec<u8>> {
-        let loc = {
+        let locate = || {
             let db = self.inner.db();
-            index::blob_location(&db, h)?
+            index::blob_location(&db, h)
         };
-        match loc {
-            None => Err(Error::BlobNotFound(*h)),
-            Some(Location::Loose) => files::read_loose(&self.inner.root, h),
-            Some(Location::Pack { id, offset }) => {
-                files::read_packed(&self.inner.root, h, id, offset)
+        let mut loc = locate()?;
+        loop {
+            let r = match loc {
+                None => return Err(Error::BlobNotFound(*h)),
+                Some(Location::Loose) => files::read_loose(&self.inner.root, h),
+                Some(Location::Pack { id, offset }) => {
+                    files::read_packed(&self.inner.root, h, id, offset)
+                }
+            };
+            // Compaction may have moved the blob between the lookup and the
+            // read. Try again only if the index now says something else.
+            if let Err(Error::Corrupt(_)) = r {
+                let now = locate()?;
+                if now != loc {
+                    loc = now;
+                    continue;
+                }
             }
+            return r;
         }
     }
 
@@ -311,6 +462,10 @@ impl Store {
         let inner = &self.inner;
         inner.fail.check(FailPoint::Poisoned)?;
         let mut db = inner.db();
+        let mut log = inner.log.lock().expect("log lock");
+        let Some(lg) = log.as_mut() else {
+            return Err(log_broken());
+        };
         let tx = db.transaction()?;
         if index::capture(&tx, id)?.is_none() {
             return Err(Error::CaptureNotFound(id));
@@ -337,9 +492,16 @@ impl Store {
                 }
             }
         }
+        index::log_next(&tx, Record::Del { id })?;
         inner.fail.check(FailPoint::DeleteBeforeCommit)?;
         tx.commit()?;
         inner.fail.check(FailPoint::DeleteAfterCommit)?;
+        if let Err(e) = lg.append(Record::Del { id }, &inner.fail) {
+            *log = None;
+            return Err(e);
+        }
+        drop(log);
+        inner.fail.check(FailPoint::DeleteAfterLog)?;
         // Still holding the index lock: no batch can decide to reuse these
         // files while they are being removed. A file that cannot be removed
         // is left as an orphan for garbage collection.
@@ -353,7 +515,50 @@ impl Store {
     /// Totals for the whole store.
     pub fn stats(&self) -> Result<Stats> {
         let db = self.inner.db();
-        index::stats(&db)
+        let mut s = index::stats(&db)?;
+        s.dead_pack_bytes = index::pack_usage(&db)?
+            .into_iter()
+            .map(|(_, committed, live)| {
+                committed.saturating_sub(files::PACK_MAGIC.len() as u64 + live)
+            })
+            .sum();
+        Ok(s)
+    }
+
+    /// Total size of a set of captures, and what deleting all of them would
+    /// free. Deleting them and then running [`Store::gc`] frees exactly
+    /// `freed_if_deleted` bytes, unless other captures change meanwhile.
+    pub fn sizes(&self, ids: &[CaptureId]) -> Result<Sizes> {
+        let db = self.inner.db();
+        let mut uses: HashMap<Hash, u64> = HashMap::new();
+        let ids: BTreeSet<CaptureId> = ids.iter().copied().collect();
+        for &id in &ids {
+            if index::capture(&db, id)?.is_none() {
+                return Err(Error::CaptureNotFound(id));
+            }
+            for h in index::capture_refs(&db, id)? {
+                *uses.entry(h).or_default() += 1;
+            }
+        }
+        let hashes: Vec<Hash> = uses.keys().copied().collect();
+        let rows = index::blob_rows(&db, &hashes)?;
+        let pins = self.inner.pins.lock().expect("pins lock");
+        let mut s = Sizes::default();
+        for r in rows {
+            s.total += r.stored;
+            if r.refcount == uses[&r.hash] && !pins.contains_key(&r.hash) {
+                s.freed_if_deleted += r.stored;
+            }
+        }
+        Ok(s)
+    }
+
+    /// The index content that does not depend on where blobs are stored,
+    /// for comparing an index with its rebuild.
+    #[doc(hidden)]
+    pub fn logical_dump(&self) -> Result<Vec<String>> {
+        let db = self.inner.db();
+        index::logical_dump(&db)
     }
 
     /// Read every capture and every blob, and compare reference counts with
@@ -362,6 +567,23 @@ impl Store {
         let mut r = CheckReport::default();
         let (captures, blobs, packs) = {
             let db = self.inner.db();
+            let _log = self.inner.log.lock().expect("log lock");
+            let state = index::log_state(&db)?;
+            match log::read(&self.inner.root) {
+                Ok(replay) => {
+                    if replay.generation != state.generation || replay.records != state.seq {
+                        r.problems.push(format!(
+                            "capture log at {}/{}, index expects {}/{}",
+                            replay.generation, replay.records, state.generation, state.seq
+                        ));
+                    }
+                    if replay.live != index::live(&db)? {
+                        r.problems
+                            .push("capture log and index list different captures".into());
+                    }
+                }
+                Err(e) => r.problems.push(format!("capture log: {e}")),
+            }
             (
                 index::captures(&db)?,
                 index::all_blobs(&db)?,
@@ -505,28 +727,16 @@ impl Batch {
             (Location::Loose, files::loose_stored_len(enc.data.len()))
         } else {
             let mut w = inner.pack.lock().expect("pack lock");
-            let full = w
-                .active
-                .as_ref()
-                .is_none_or(|p| p.len >= inner.opts.pack_max);
-            if full {
-                let id = w.next_id;
-                w.next_id += 1;
-                w.active = Some(ActivePack::create(&inner.root, id)?);
+            let (id, offset, end) =
+                w.append(&inner.root, &inner.opts, &h, &enc, raw, &inner.fail)?;
+            if !self.packs.contains_key(&id) {
+                *inner
+                    .batch_packs
+                    .lock()
+                    .expect("batch packs lock")
+                    .entry(id)
+                    .or_default() += 1;
             }
-            let p = w.active.as_mut().expect("active pack");
-            let offset = match p.append(&h, &enc, raw, &inner.fail) {
-                Ok(o) => o,
-                Err(e) => {
-                    // Part of the entry may be in the file, so later offsets
-                    // would be wrong. Start a new pack; the torn tail is
-                    // past the committed length and cut off at next open.
-                    w.active = None;
-                    return Err(e);
-                }
-            };
-            let end = p.len;
-            let id = p.id;
             let e = self.packs.entry(id).or_default();
             *e = (*e).max(end);
             (Location::Pack { id, offset }, end - offset)
@@ -557,6 +767,10 @@ impl Batch {
         uses.dedup();
 
         let mut db = inner.db();
+        let mut log = inner.log.lock().expect("log lock");
+        let Some(lg) = log.as_mut() else {
+            return Err(log_broken());
+        };
         let tx = db.transaction()?;
         for (h, s) in &self.staged {
             index::insert_blob(&tx, h, s.loc, s.stored, s.raw, s.codec as u8)?;
@@ -569,11 +783,19 @@ impl Batch {
                 return Err(Error::MissingBlob(*h));
             }
         }
-        let id = index::insert_capture(&tx, manifest, &mh, &uses)?;
+        let id = index::insert_capture(&tx, None, manifest, &mh, &uses)?;
+        let rec = Record::Add { id, manifest: mh };
+        index::log_next(&tx, rec)?;
         inner.fail.check(FailPoint::BeforeCommit)?;
         tx.commit()?;
-        drop(db);
         inner.fail.check(FailPoint::AfterCommit)?;
+        if let Err(e) = lg.append(rec, &inner.fail) {
+            *log = None;
+            return Err(e);
+        }
+        drop(log);
+        drop(db);
+        inner.fail.check(FailPoint::AfterLog)?;
         Ok(id)
     }
 
@@ -581,16 +803,7 @@ impl Batch {
         let inner = &self.inner;
         if !self.packs.is_empty() {
             let w = inner.pack.lock().expect("pack lock");
-            for id in self.packs.keys() {
-                match &w.active {
-                    Some(p) if p.id == *id => p.file.sync_data()?,
-                    // Windows needs write access to flush a file.
-                    _ => fs::OpenOptions::new()
-                        .write(true)
-                        .open(files::pack_path(&inner.root, *id))?
-                        .sync_all()?,
-                }
-            }
+            w.sync(&inner.root, self.packs.keys().copied())?;
         }
         for d in &self.dirs {
             files::sync_dir(d)?;
@@ -604,7 +817,83 @@ impl Drop for Batch {
         for h in &self.pinned {
             self.inner.unpin(h);
         }
+        let mut bp = self.inner.batch_packs.lock().expect("batch packs lock");
+        for id in self.packs.keys() {
+            if let Some(n) = bp.get_mut(id) {
+                *n -= 1;
+                if *n == 0 {
+                    bp.remove(id);
+                }
+            }
+        }
     }
+}
+
+fn log_broken() -> Error {
+    Error::Corrupt("writing the capture log failed earlier; reopen the store".into())
+}
+
+/// Bring the capture log in line with the index after a crash.
+fn reconcile_log(root: &Path, db: &Connection, fail: &Fail) -> Result<()> {
+    let st = index::log_state(db)?;
+    if !log::path(root).exists() {
+        // A store from before the log existed, or a lost log.
+        let live = index::live(db)?;
+        let generation = st.generation + 1;
+        let seq = log::rewrite(root, generation, &live, index::max_id(db)?, fail)?;
+        return index::set_log_state(
+            db,
+            index::LogState {
+                generation,
+                seq,
+                pending: None,
+            },
+        );
+    }
+    let mut replay = log::read(root)?;
+    if replay.generation == st.generation + 1 {
+        // Compaction rewrote the log and crashed before telling the index.
+        return index::set_log_state(
+            db,
+            index::LogState {
+                generation: replay.generation,
+                seq: replay.records,
+                pending: None,
+            },
+        );
+    }
+    if replay.generation != st.generation {
+        return Err(Error::Corrupt(format!(
+            "capture log generation {} does not match the index ({})",
+            replay.generation, st.generation
+        )));
+    }
+    if replay.records + 1 == st.seq
+        && let Some(rec) = st.pending
+    {
+        // Crashed between the index commit and the log append.
+        Log::open(root)?.append(rec, fail)?;
+        replay.apply(rec);
+    } else if replay.records != st.seq {
+        return Err(Error::Corrupt(format!(
+            "capture log has {} records, the index expects {}",
+            replay.records, st.seq
+        )));
+    }
+    if replay.live != index::live(db)? {
+        return Err(Error::Corrupt(
+            "capture log and index list different captures; use Store::rebuild_index".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// True if there are blob or pack files.
+fn has_data(root: &Path) -> Result<bool> {
+    if !files::list_loose(root)?.is_empty() {
+        return Ok(true);
+    }
+    Ok(fs::read_dir(root.join("packs"))?.next().is_some())
 }
 
 /// Make the pack files match the index after a crash, and pick the pack to
@@ -681,8 +970,26 @@ pub(crate) enum FailPoint {
     AfterCommit,
     /// Deletion built, not committed.
     DeleteBeforeCommit,
-    /// Deletion committed, files not yet removed.
+    /// Deletion committed, not yet in the capture log.
     DeleteAfterCommit,
+    /// Deletion in the capture log, files not yet removed.
+    DeleteAfterLog,
+    /// Capture committed and in the capture log.
+    AfterLog,
+    /// Appending to the capture log (the crash tears the write).
+    LogAppend,
+    /// New capture log written to its temporary file.
+    LogTmpWritten,
+    /// New capture log renamed into place, index not yet told.
+    LogRenamed,
+    /// GC: unreferenced rows chosen, not committed.
+    GcBeforeCommit,
+    /// GC: rows removed, files not yet.
+    GcAfterCommit,
+    /// Compaction: live entries copied and synced, index not yet updated.
+    RepackCopied,
+    /// Compaction: index updated, old pack not yet removed.
+    RepackCommitted,
 }
 
 type FailHook = Box<dyn Fn(FailPoint) -> bool + Send + Sync>;
@@ -734,6 +1041,7 @@ impl Store {
                 hook: Some(Box::new(hook)),
                 crashed: Default::default(),
             },
+            false,
         )
     }
 }
