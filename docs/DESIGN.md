@@ -96,10 +96,27 @@ Replayed pages must never be mistaken for live ones. The extension shows the cap
 
 ### Making replay reliable
 
-- **Changing URLs.** Exact match first, then a match that ignores cache-busters and tracking parameters, then per-site rules.
-- **POST and API calls.** Matched on URL plus a hash of the normalised body.
-- **Scripts that use the clock or random numbers.** An optional injected script freezes both to the capture time.
-- **Leaks.** In Offline and Time travel mode, nothing reaches the internet, including WebSockets.
+A throwaway prototype recorded 20 varied sites and replayed them with the network cut ([findings](spike-0b-findings.md)). Pages served at their original URL worked on 19 of them, and the rules below follow from what it measured.
+
+**Matching.** Each request is answered by the first of these tiers that matches, and the response records which tier it was:
+
+1. **Exact:** method, URL and a hash of the body. In the prototype this answered all page content.
+2. **Normalised:** cache-busters and tracking parameters are ignored and the query is sorted. For POST and API calls, the body is normalised too before hashing.
+3. **Per-site rules:** for sites that need more, for example removing a session parameter, or timestamps and request IDs from a JSON body.
+4. **Image variants:** a missing image is served from a recorded one on the same host whose URL differs only in numbers, picking the closest size at or above the one asked for. Without this, a screen with another size or pixel density asks for `srcset` variants that were never recorded.
+5. **Empty answers:** offline, an unmatched POST, `sendBeacon` call or CORS preflight gets `204 No Content` or a permissive preflight answer. In the prototype these were nearly all analytics and telemetry, which carry a fresh ID on every call and never match. Serving them a stored answer to a different call would be wrong, and an error would only add noise.
+
+Anything else gets the "not archived" page or a 404.
+
+**Clock.** Pages replayed days later can break when they compare the server's rendered time with the browser clock. In the prototype, a React news site threw hydration errors this way, 30 days on. An injected script freezes `Date` and `Math.random` at the capture time:
+
+- It is on by default in Offline and Time travel mode, with a switch per site.
+- It turns itself off on pages that load a known bot challenge, because freezing the clock breaks those scripts.
+- The script is allowed by adding its hash to the page's Content-Security-Policy. The policy is never removed.
+
+**Range requests.** Media and fonts are often fetched in parts. The full resource is stored where possible, and Range requests are answered from it.
+
+**Leaks.** In Offline and Time travel mode, nothing reaches the internet, including WebSockets and any protocol other than HTTP and TLS tunnelled through `CONNECT`. The proxy refuses these instead of passing them on.
 
 ### Browser extension
 
@@ -112,6 +129,8 @@ It offers:
 - Create a rule from the current URL, with a preview of what it would match.
 - A timeline of earlier captures, with Compare next to each one.
 - Collection, tags and a note at the moment of saving.
+
+The recorder streams each response to the browser while it hashes and stores it, so long downloads, long polls and event streams are never held in memory or delayed.
 
 When you mark a page whose host was not being intercepted, the extension adds the host and reloads the page past the browser cache. Without that reload, cached files would never pass through the proxy.
 
@@ -126,7 +145,17 @@ The crawler has two engines behind one queue:
 
 Rules choose the engine. In automatic mode the HTTP engine runs first, and a page with little text but many scripts is retried in Chromium. The crawler obeys robots.txt by default, limits requests per host, backs off on 429 and 503, and resumes after a restart.
 
-The proxy engine can build on [hudsucker](https://docs.rs/crate/hudsucker/latest), a Rust interception proxy with HTTP/2 and WebSocket support, licensed MIT or Apache-2.0.
+The Chromium engine records at a device pixel ratio of 2, so that the larger image variants are stored as well. Every crawl is a first visit, so each site can store a consent cookie or a step that dismisses its consent dialog. Without one, the archived pages show that dialog.
+
+The proxy engine can build on [hudsucker](https://docs.rs/crate/hudsucker/latest), a Rust interception proxy with HTTP/2 and WebSocket support, licensed MIT or Apache-2.0. In version 0.25, a connection that is neither HTTP nor TLS after `CONNECT` is tunnelled to the real host without asking the handler. That breaks the offline guarantee, so FeroVault carries a patch until the upstream project accepts a hook to refuse it.
+
+### Capture quality
+
+A capture can look complete and still be useless. Before a capture is kept:
+
+- **Challenge and block pages** from bot protection ("Just a moment", "Attention Required", "Access denied") are detected by the final page, and the capture is marked failed. The HTTP status alone is not enough: some sites answer 403 first and let the page solve a challenge.
+- **Failed captures** are listed in the console with the reason, and cleanup removes them first.
+- **The extension's page snapshot** is the fallback for sites that block the proxy or crawler.
 
 ## Archive rules
 
@@ -165,6 +194,8 @@ quota = "10GB"
 **Wildcards.** `*` matches within one part of a host or path, `**` matches across parts, and `re:` starts a regular expression. Matching runs on a normalised URL.
 
 **Criteria.** Content type, size, HTTP status, language, link depth, last-modified date, words in the text, and presence of a CSS selector. Language, text and selector criteria apply to pages only. When a page is kept, the images, styles and scripts it needs are kept with it.
+
+**Trackers.** Known analytics and advertising hosts are never archived by default. They take space, and offline they only need the empty answer described under replay.
 
 **Precedence.** The global never-archive list always wins. After that an exclude beats an include, and among matching rules the one highest in the list applies.
 
@@ -365,7 +396,7 @@ Each phase ends with a test that has to pass, shown under its diamond. No dates 
 + 2\. Daily use → 3. On the move
 + 3\. On the move → 4. Extensible
 
-Phase 1 should start with replay, because that is the hardest part. Archive and replay about 20 varied sites with a throwaway prototype before building the console.
+Phase 1 started with replay, because that is the hardest part. A throwaway prototype archived and replayed 20 varied sites before anything else was built. Its [findings](spike-0b-findings.md) shaped the replay, crawler and capture-quality sections above.
 
 ## Risks and open decision
 
@@ -373,8 +404,9 @@ Phase 1 should start with replay, because that is the hardest part. Archive and 
 
 | Risk | Effect | Response |
 | --- | --- | --- |
-| Some sites replay badly | Broken pages offline | Keep a fixed set of test sites and run it on every release |
-| Bot protection rejects the proxy or crawler | Pages cannot be captured | Bypass the host and store the page snapshot from the extension |
+| Some sites replay badly | Broken pages offline | Keep a fixed set of test sites and run it on every release. Record which matching tier served each response |
+| Bot protection rejects the proxy or crawler | Pages cannot be captured, or the block page is archived | Detect challenge pages and mark the capture failed. Bypass the host and store the page snapshot from the extension |
+| The proxy library leaks or changes | Offline mode reaches the internet | Patch hudsucker until upstream has a hook. Test on every release that nothing leaves the proxy offline |
 | Certificate authority key is stolen | Attacker can impersonate sites to your browser | Per-server key, encrypted storage, easy replacement |
 | Index is damaged | Archive looks empty | Rebuild it from the manifests, and test that in every release |
 | Copyright and personal data | Sharing an archive may not be allowed | Private by default, and exports are a deliberate step |
