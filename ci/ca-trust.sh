@@ -9,6 +9,8 @@
 # runner's certificate stores, so do not run it on your own machine.
 
 set -euo pipefail
+# Logs need a token to read; make any failure outside check() visible too.
+trap 'printf "::error title=certificate trust (%s): line %s failed (exit %s)::%s\n" "${RUNNER_OS:-?}" "$LINENO" "$?" "$BASH_COMMAND"' ERR
 
 cargo build -p ferovault-ca --example ca-trust --locked
 bin=target/debug/examples/ca-trust
@@ -61,7 +63,9 @@ if [ "$RUNNER_OS" = macOS ]; then
   # dialog, even as root; without a user it waits forever. Allow it on
   # this throwaway runner only. The setup wizard runs with a user, who
   # sees the dialog.
-  sudo security authorizationdb write com.apple.trust-settings.admin allow
+  check "macOS version" sw_vers
+  check "allow admin trust settings without a dialog" \
+    sudo security authorizationdb write com.apple.trust-settings.admin allow
 fi
 
 check "create CA" "$bin" init "$data" "$secret"
