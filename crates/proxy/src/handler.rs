@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use crate::index::{Entry, ReplayIndex, RequestKeys, Tier};
 use crate::recorder::{Recorded, Recorder};
 use crate::replay::{self, Asked};
-use crate::tee::{Copied, Tee};
+use crate::tee::{Copied, Kept, Spill, Tee};
 use crate::{Mode, ProxyConfig, challenge, strip};
 
 /// Counts of how requests were answered, for tests and the console.
@@ -289,7 +289,7 @@ impl Handler {
         let (body, rx) = if body_is_empty(&parts.headers, &parts.method) {
             (body, None)
         } else {
-            let (b, rx) = Tee::wrap(body, self.shared.config.max_request_body);
+            let (b, rx) = Tee::wrap(body, self.shared.config.max_request_body as u64, None);
             (b, Some(rx))
         };
         let pending = Pending {
@@ -416,7 +416,11 @@ impl HttpHandler for Handler {
         let cfg = &self.shared.config;
         let recorder = self.shared.recorder.clone();
         let (parts, body) = res.into_parts();
-        let (body, rx) = Tee::wrap(body, cfg.max_body);
+        let spill = Spill {
+            store: self.shared.store.clone(),
+            at: cfg.spill_body_at,
+        };
+        let (body, rx) = Tee::wrap(body, cfg.max_body, Some(spill));
         let status = parts.status.as_u16();
         let response_headers = strip::response_headers(&parts.headers);
         let content_type = header_str(&parts.headers, "content-type").map(str::to_owned);
@@ -426,11 +430,11 @@ impl HttpHandler for Handler {
         tokio::spawn(async move {
             let request_copy = match p.body {
                 Some(rx) => rx.await.unwrap_or(Copied::Incomplete),
-                None => Copied::Complete(Vec::new()),
+                None => Copied::Complete(Kept::memory(Vec::new())),
             };
             let (request_body, request_note) = match request_copy {
-                Copied::Complete(b) if b.is_empty() => (None, None),
-                Copied::Complete(b) => {
+                Copied::Complete(k) if k.is_empty() => (None, None),
+                Copied::Complete(Kept { head: b, .. }) => {
                     let (kept, had_password) = strip::request_body(p.content_type.as_deref(), &b);
                     let note = match (&kept, had_password) {
                         (None, true) => Some("request body not stored: password field".to_owned()),
@@ -447,12 +451,12 @@ impl HttpHandler for Handler {
                 .is_some_and(|n| n.contains("password"));
             let response_body = rx.await.unwrap_or(Copied::Incomplete);
             let challenge = match (&response_body, p.is_document) {
-                (Copied::Complete(b), true) => challenge::detect(
+                (Copied::Complete(k), true) => challenge::detect(
                     status,
                     content_type.as_deref(),
                     content_encoding.as_deref(),
                     cf_mitigated.as_deref(),
-                    b,
+                    &k.head,
                 ),
                 (_, true) => challenge::detect(
                     status,

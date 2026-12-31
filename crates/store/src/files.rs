@@ -29,7 +29,7 @@ use crate::codec::{self, Codec, Encoded};
 use crate::{Error, Hash, Result};
 
 const LOOSE_MAGIC: &[u8; 4] = b"FVB1";
-const LOOSE_HEADER: u64 = 4 + 1 + 8;
+pub(crate) const LOOSE_HEADER: u64 = 4 + 1 + 8;
 pub(crate) const PACK_MAGIC: &[u8; 8] = b"FVPACK1\n";
 const ENTRY_MAGIC: &[u8; 4] = b"FVE1";
 pub(crate) const ENTRY_HEADER: u64 = 4 + 32 + 1 + 8 + 8;
@@ -94,6 +94,118 @@ pub(crate) fn write_loose(
     fs::rename(&tmp, &path)?;
     fail.check(crate::FailPoint::LooseRenamed)?;
     Ok(dir.to_path_buf())
+}
+
+/// What became of a spool file.
+pub(crate) enum Adopted {
+    /// Now the loose blob, in `dir`; `stored` is the data length.
+    Loose {
+        dir: PathBuf,
+        codec: Codec,
+        stored: u64,
+    },
+    /// Compressed so well that it belongs in a pack.
+    Small(Encoded<'static>),
+}
+
+fn loose_tmp(dir: &Path, h: &Hash) -> PathBuf {
+    static TMP: AtomicU64 = AtomicU64::new(0);
+    dir.join(format!(
+        "{}.tmp-{}-s{}",
+        h.to_hex(),
+        std::process::id(),
+        TMP.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Turn a spool file (`LOOSE_HEADER` reserved bytes, then `raw_len` bytes
+/// of content hashing to `h`) into the loose blob for `h`. The spool file
+/// is renamed into place with its header filled in, or, if a sample shows
+/// zstd saves at least 10%, a compressed copy is written instead. The
+/// spool file is gone afterwards, also on error.
+pub(crate) fn adopt_spool(
+    root: &Path,
+    h: &Hash,
+    spool: &Path,
+    raw_len: u64,
+    pack_threshold: usize,
+    fail: &crate::Fail,
+) -> Result<Adopted> {
+    let r = adopt_inner(root, h, spool, raw_len, pack_threshold, fail);
+    let _ = fs::remove_file(spool);
+    r
+}
+
+fn adopt_inner(
+    root: &Path,
+    h: &Hash,
+    spool: &Path,
+    raw_len: u64,
+    pack_threshold: usize,
+    fail: &crate::Fail,
+) -> Result<Adopted> {
+    let path = loose_path(root, h);
+    let dir = path.parent().expect("blob path has a parent").to_path_buf();
+    fs::create_dir_all(&dir)?;
+    let mut src = OpenOptions::new().read(true).write(true).open(spool)?;
+    src.seek(SeekFrom::Start(LOOSE_HEADER))?;
+    let mut sample = Vec::new();
+    (&mut src)
+        .take(crate::spool::SAMPLE as u64)
+        .read_to_end(&mut sample)?;
+    if codec::encode(&sample).codec == Codec::Zstd {
+        let tmp = loose_tmp(&dir, h);
+        let r = (|| -> Result<Option<Adopted>> {
+            let mut out = std::io::BufWriter::new(File::create(&tmp)?);
+            out.write_all(LOOSE_MAGIC)?;
+            out.write_all(&[Codec::Zstd as u8])?;
+            out.write_all(&raw_len.to_le_bytes())?;
+            src.seek(SeekFrom::Start(LOOSE_HEADER))?;
+            codec::encode_stream((&mut src).take(raw_len), &mut out)?;
+            let f = out.into_inner().map_err(|e| e.into_error())?;
+            let stored = f.metadata()?.len() - LOOSE_HEADER;
+            if stored * 10 >= raw_len * 9 {
+                return Ok(None);
+            }
+            if stored < pack_threshold as u64 {
+                drop(f);
+                let mut data = fs::read(&tmp)?;
+                data.drain(..LOOSE_HEADER as usize);
+                return Ok(Some(Adopted::Small(Encoded {
+                    codec: Codec::Zstd,
+                    data: std::borrow::Cow::Owned(data),
+                })));
+            }
+            f.sync_all()?;
+            drop(f);
+            fail.check(crate::FailPoint::LooseTmpWritten)?;
+            fs::rename(&tmp, &path)?;
+            fail.check(crate::FailPoint::LooseRenamed)?;
+            Ok(Some(Adopted::Loose {
+                dir: dir.clone(),
+                codec: Codec::Zstd,
+                stored,
+            }))
+        })();
+        let _ = fs::remove_file(&tmp);
+        if let Some(a) = r? {
+            return Ok(a);
+        }
+    }
+    src.seek(SeekFrom::Start(0))?;
+    src.write_all(LOOSE_MAGIC)?;
+    src.write_all(&[Codec::Raw as u8])?;
+    src.write_all(&raw_len.to_le_bytes())?;
+    src.sync_all()?;
+    drop(src);
+    fail.check(crate::FailPoint::LooseTmpWritten)?;
+    fs::rename(spool, &path)?;
+    fail.check(crate::FailPoint::LooseRenamed)?;
+    Ok(Adopted::Loose {
+        dir,
+        codec: Codec::Raw,
+        stored: raw_len,
+    })
 }
 
 /// Read and verify a loose blob.

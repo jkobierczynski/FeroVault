@@ -142,7 +142,7 @@ It offers:
 - A timeline of earlier captures, with Compare next to each one.
 - Collection, tags and a note at the moment of saving.
 
-The recorder streams each response to the browser while it keeps a copy, so long downloads, long polls and event streams are never delayed. The copy is held in memory up to a size limit (64 MB by default) and written when the body ends; a larger body still reaches the browser in full and is recorded without it. Writing large bodies straight to disk needs a streaming write in the store, which is step 2b0 in the plan.
+The recorder streams each response to the browser while it keeps a copy, so long downloads, long polls and event streams are never delayed. The copy is held in memory up to 1 MB. A longer body is written to a spool file in the store while it streams, and hashed on the way, so memory stays flat whatever the size. Each piece still reaches the browser at once; only a disk slower than the network makes the next piece wait. Bodies above a size limit (4 GB by default) reach the browser in full and are recorded without the body. Request bodies stay in memory (4 MB limit), because password fields must be removed from the whole body before it is stored.
 
 The proxy groups exchanges into page captures: a page load opens a capture, and requests whose `Referer` is that page, or a file already in it, join it. A capture is written once the page has been quiet for a while (10 seconds by default).
 
@@ -239,7 +239,7 @@ Steps 4 and 5 run when you open a comparison or when a rule asks for them.
 
 ### Layout
 
-- **Blobs.** Response bodies, named by their BLAKE3 hash and compressed with zstd where that helps. Small files are packed together to avoid millions of tiny files.
+- **Blobs.** Response bodies, named by their BLAKE3 hash and compressed with zstd where that helps. Small files are packed together to avoid millions of tiny files. A large body is spooled to a temporary file while it arrives, then renamed into place, or compressed into place if a 1 MB sample shows zstd saves at least 10%.
 - **Manifests.** One record per capture: URLs, headers, times, rule, and the hashes it needs. Manifests are stored as blobs too, so the index can be rebuilt from them.
 - **Capture log.** An append-only file lists every capture added and deleted. Manifests alone cannot say which captures are live, because a deleted capture's manifest can stay in a pack file until compaction. A rebuild replays the log, then reads the manifests.
 - **Index.** SQLite for URLs, captures, rules and jobs, plus a full-text search index.

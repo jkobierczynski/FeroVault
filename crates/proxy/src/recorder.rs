@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use ferovault_store::{CaptureId, Exchange, Header, Manifest, Store};
 use tokio::sync::Notify;
 
-use crate::tee::Copied;
+use crate::tee::{Copied, Kept};
 
 /// One finished exchange, already stripped.
 #[derive(Debug)]
@@ -248,9 +248,12 @@ fn commit(store: &Store, mut p: Page) -> ferovault_store::Result<CaptureId> {
             _ => None,
         };
         let mut notes: Vec<String> = e.request_note.into_iter().collect();
-        let response_body = match &e.response_body {
-            Copied::Complete(b) if !b.is_empty() => Some(batch.put(b)?),
-            Copied::Complete(_) => None,
+        let response_body = match e.response_body {
+            Copied::Complete(k) if k.is_empty() => None,
+            Copied::Complete(Kept {
+                spooled: Some(s), ..
+            }) => Some(batch.put_spooled(s)?),
+            Copied::Complete(k) => Some(batch.put(&k.head)?),
             Copied::TooLarge => {
                 notes.push("response too large".into());
                 None
