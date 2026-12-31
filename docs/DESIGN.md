@@ -118,6 +118,18 @@ Anything else gets the "not archived" page or a 404.
 
 **Leaks.** In Offline and Time travel mode, nothing reaches the internet, including WebSockets and any protocol other than HTTP and TLS tunnelled through `CONNECT`. The proxy refuses these instead of passing them on.
 
+**How the proxy does this.** These are the details chosen when replay was built:
+
+- Every replayed response has three headers: `X-FeroVault-Capture` (the capture ID), `X-FeroVault-Captured-At` (RFC 3339) and `X-FeroVault-Tier` (`exact`, `normalised`, `site`, `image-variant`, `empty` or `miss`). Replayed responses are sent with `Cache-Control: no-store`, so the browser never keeps an archived copy as if it were live.
+- Image variants are tried only for image requests (fetch metadata, `Accept`, or the file name). A candidate has the same URL with only numbers changed; the first number that differs is taken as the size. Without a candidate at or above the size asked for, the largest smaller one is used.
+- An unmatched GET for a tracker host also gets `204`, so a page does not wait for it.
+- The clock script is injected after `<head>`, before the page's own scripts, and only into HTML that decodes. The page is then served unencoded. The CSP hash is added to `script-src-elem`, else `script-src`, else a new `script-src` that copies `default-src`. A policy that allows `'unsafe-inline'` without a nonce or hash is left alone, because adding a hash would switch `'unsafe-inline'` off.
+- `Date` starts at the capture time and runs at normal speed, so timers and animations work. `Math.random` gets a fixed seed from the capture time.
+- A Range request for a stored full response is answered with `206` from that body, or `416` if it cannot be satisfied.
+- Live with fallback asks the archive first and keeps the match. The archived copy is served when the site returns 404 or 410, or cannot be reached.
+- Time travel serves the newest capture at or before the chosen date. Before the first capture, it serves the oldest one.
+- The replay index lives in memory. It is built from the store's manifests when the proxy starts, and each new capture is added once it is written.
+
 ### Browser extension
 
 The extension is a remote control and does not do the archiving itself. Chrome’s Manifest V3 limits blocking request handlers to [policy-installed extensions](https://developer.chrome.com/docs/extensions/reference/api/webRequest), so interception belongs in the proxy.
@@ -130,7 +142,7 @@ It offers:
 - A timeline of earlier captures, with Compare next to each one.
 - Collection, tags and a note at the moment of saving.
 
-The recorder streams each response to the browser while it keeps a copy, so long downloads, long polls and event streams are never delayed. The copy is held in memory up to a size limit (64 MB by default) and written when the body ends; a larger body still reaches the browser in full and is recorded without it. Writing large bodies straight to disk needs a streaming write in the store and comes later.
+The recorder streams each response to the browser while it keeps a copy, so long downloads, long polls and event streams are never delayed. The copy is held in memory up to a size limit (64 MB by default) and written when the body ends; a larger body still reaches the browser in full and is recorded without it. Writing large bodies straight to disk needs a streaming write in the store, which is step 2b0 in the plan.
 
 The proxy groups exchanges into page captures: a page load opens a capture, and requests whose `Referer` is that page, or a file already in it, join it. A capture is written once the page has been quiet for a while (10 seconds by default).
 
@@ -149,7 +161,7 @@ Rules choose the engine. In automatic mode the HTTP engine runs first, and a pag
 
 The Chromium engine records at a device pixel ratio of 2, so that the larger image variants are stored as well. Every crawl is a first visit, so each site can store a consent cookie or a step that dismisses its consent dialog. Without one, the archived pages show that dialog.
 
-The proxy engine can build on [hudsucker](https://docs.rs/crate/hudsucker/latest), a Rust interception proxy with HTTP/2 and WebSocket support, licensed MIT or Apache-2.0. In version 0.25, a connection that is neither HTTP nor TLS after `CONNECT` is tunnelled to the real host without asking the handler. The same happens for hosts the proxy does not intercept. That breaks the offline guarantee, so FeroVault carries a patch (`vendor/hudsucker`) until the upstream project has a hook: `should_tunnel` is asked before any tunnel is opened and can refuse it.
+The proxy engine can build on [hudsucker](https://docs.rs/crate/hudsucker/latest), a Rust interception proxy with HTTP/2 and WebSocket support, licensed MIT or Apache-2.0. In version 0.25, a connection that is neither HTTP nor TLS after `CONNECT` is tunnelled to the real host without asking the handler. The same happens for hosts the proxy does not intercept. That breaks the offline guarantee, so FeroVault carries a patch (`vendor/hudsucker`) until the upstream project has a hook: `should_tunnel` is asked before any tunnel is opened and can refuse it. The patch also adds a `websocket-tls` feature: without it, hudsucker 0.25 ignores the TLS settings it is given for WebSocket connections to the site, unless its `rustls-client` feature (with its own root list) is on.
 
 ### Capture quality
 

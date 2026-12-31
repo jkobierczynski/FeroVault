@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ferovault_store::{Exchange, Header, Manifest, Store};
+use ferovault_store::{CaptureId, Exchange, Header, Manifest, Store};
 use tokio::sync::Notify;
 
 use crate::tee::Copied;
@@ -70,9 +70,13 @@ struct State {
     by_url: HashMap<String, u64>,
 }
 
+/// Called with each capture id after it is written, on a blocking thread.
+pub type OnWritten = Arc<dyn Fn(&Store, CaptureId) + Send + Sync>;
+
 /// Collects exchanges and writes captures.
 pub struct Recorder {
     store: Store,
+    on_written: Option<OnWritten>,
     idle: Duration,
     state: Mutex<State>,
     in_flight: AtomicUsize,
@@ -83,9 +87,10 @@ pub struct Recorder {
 
 impl Recorder {
     /// A recorder writing to `store`.
-    pub fn new(store: Store, idle: Duration) -> Arc<Self> {
+    pub fn new(store: Store, idle: Duration, on_written: Option<OnWritten>) -> Arc<Self> {
         Arc::new(Self {
             store,
+            on_written,
             idle,
             state: Mutex::new(State::default()),
             in_flight: AtomicUsize::new(0),
@@ -199,7 +204,15 @@ impl Recorder {
         for p in pages {
             let store = self.store.clone();
             let url = p.page_url.clone();
-            match tokio::task::spawn_blocking(move || commit(&store, p)).await {
+            let hook = self.on_written.clone();
+            let job = move || {
+                let id = commit(&store, p)?;
+                if let Some(h) = hook {
+                    h(&store, id);
+                }
+                Ok::<_, ferovault_store::Error>(())
+            };
+            match tokio::task::spawn_blocking(job).await {
                 Ok(Ok(())) => {
                     self.written.fetch_add(1, Ordering::SeqCst);
                 }
@@ -216,7 +229,7 @@ impl Recorder {
     }
 }
 
-fn commit(store: &Store, mut p: Page) -> ferovault_store::Result<()> {
+fn commit(store: &Store, mut p: Page) -> ferovault_store::Result<CaptureId> {
     p.exchanges.sort_by_key(|e| e.started_at);
     let mut m = Manifest::new(&p.page_url, p.captured_at);
     m.private = p.exchanges.iter().any(|e| e.logged_in);
@@ -263,6 +276,5 @@ fn commit(store: &Store, mut p: Page) -> ferovault_store::Result<()> {
             },
         });
     }
-    batch.commit(&m)?;
-    Ok(())
+    batch.commit(&m)
 }

@@ -5,12 +5,16 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ferovault_ca::LeafCache;
 use ferovault_store::Store;
 use hudsucker::Proxy;
 use hudsucker::certificate_authority::CertificateAuthority;
+use hudsucker::hyper::Uri;
 use hudsucker::hyper::http::uri::Authority;
 use hudsucker::rustls::ServerConfig;
 use hudsucker::tokio_tungstenite::Connector;
@@ -18,10 +22,33 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::handler::{Handler, Shared};
-use crate::recorder::Recorder;
+use crate::handler::{Counters, Handler, Shared};
+use crate::index::ReplayIndex;
+use crate::recorder::{OnWritten, Recorder};
 use crate::upstream::{client_config, provider};
-use crate::{Error, ProxyConfig};
+use crate::{Error, Mode, ProxyConfig};
+
+/// Counts every upstream connection the HTTP client opens.
+#[derive(Clone)]
+struct Counting<C> {
+    inner: C,
+    n: Arc<AtomicU64>,
+}
+
+impl<C: tower_service::Service<Uri>> tower_service::Service<Uri> for Counting<C> {
+    type Response = C::Response;
+    type Error = C::Error;
+    type Future = C::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        self.n.fetch_add(1, Ordering::Relaxed);
+        self.inner.call(uri)
+    }
+}
 
 /// Issues the certificates the browser sees, from the FeroVault CA.
 struct Ca(Arc<LeafCache>);
@@ -50,18 +77,41 @@ impl CertificateAuthority for Ca {
     }
 }
 
+/// How requests were answered so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayStats {
+    /// Answered by the exact tier.
+    pub exact: u64,
+    /// Answered by the normalised tier.
+    pub normalised: u64,
+    /// Answered by a per-site rule.
+    pub site: u64,
+    /// Answered with a recorded variant of an image.
+    pub image_variant: u64,
+    /// Empty answers (preflights, POST, beacons, trackers).
+    pub empty: u64,
+    /// Not in the archive.
+    pub miss: u64,
+    /// Refused offline: tunnels, WebSockets, other protocols.
+    pub refused: u64,
+    /// Attempts to reach a real server.
+    pub upstream: u64,
+}
+
 /// A running proxy.
 pub struct RunningProxy {
     addr: SocketAddr,
     recorder: Arc<Recorder>,
+    shared: Arc<Shared>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
     ticker: JoinHandle<()>,
 }
 
 impl RunningProxy {
-    /// Start a proxy on `listener`, issuing leaves from `leaves` and
-    /// recording into `store`.
+    /// Start a proxy on `listener`, issuing leaves from `leaves`, recording
+    /// into and replaying from `store`. The replay index is built from the
+    /// store first, which reads every manifest.
     pub async fn start(
         config: ProxyConfig,
         leaves: Arc<LeafCache>,
@@ -70,24 +120,54 @@ impl RunningProxy {
     ) -> Result<Self, Error> {
         let addr = listener.local_addr().map_err(Error::Io)?;
         let tls = client_config(&config.upstream)?;
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(tls.clone())
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .build();
-        let recorder = Recorder::new(store, config.page_idle);
+        let upstream = Arc::new(AtomicU64::new(0));
+        let https = Counting {
+            inner: hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config(tls.clone())
+                .https_or_http()
+                .enable_http1()
+                .enable_http2()
+                .build(),
+            n: upstream.clone(),
+        };
+        let index = {
+            let (s, c) = (store.clone(), config.clone());
+            Arc::new(
+                tokio::task::spawn_blocking(move || ReplayIndex::load(&s, &c))
+                    .await
+                    .map_err(|e| Error::Index(e.to_string()))?
+                    .map_err(|e| Error::Index(e.to_string()))?,
+            )
+        };
+        let hook: OnWritten = {
+            let (index, cfg) = (index.clone(), config.clone());
+            Arc::new(move |store: &Store, id| {
+                if let Err(e) = index.add(store, &cfg, id) {
+                    tracing::error!(capture = id, error = %e, "capture not added to the replay index");
+                }
+            })
+        };
+        let recorder = Recorder::new(store.clone(), config.page_idle, Some(hook));
         let idle = config.page_idle;
+        let mode = config.mode;
         let shared = Arc::new(Shared {
             config,
             recorder: recorder.clone(),
+            store,
+            index,
+            mode: RwLock::new(mode),
+            counters: Counters {
+                upstream,
+                ..Default::default()
+            },
+            misses: Default::default(),
         });
         let (stop, stopped) = oneshot::channel::<()>();
         let proxy = Proxy::builder()
             .with_listener(listener)
             .with_ca(Ca(leaves))
             .with_http_connector(https)
-            .with_http_handler(Handler::new(shared))
+            .with_http_handler(Handler::new(shared.clone()))
             .with_websocket_connector(Connector::Rustls(Arc::new(tls)))
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
@@ -110,6 +190,7 @@ impl RunningProxy {
         Ok(Self {
             addr,
             recorder,
+            shared,
             stop: Some(stop),
             task,
             ticker,
@@ -119,6 +200,43 @@ impl RunningProxy {
     /// The address the proxy listens on.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The current mode.
+    pub fn mode(&self) -> Mode {
+        self.shared.mode()
+    }
+
+    /// Change the mode for all new requests.
+    pub fn set_mode(&self, mode: Mode) {
+        *self.shared.mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    /// Replayable exchanges in the index.
+    pub fn archived_exchanges(&self) -> usize {
+        self.shared.index.len()
+    }
+
+    /// How requests were answered so far.
+    pub fn stats(&self) -> ReplayStats {
+        let c = &self.shared.counters;
+        let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        ReplayStats {
+            exact: g(&c.exact),
+            normalised: g(&c.normalised),
+            site: g(&c.site),
+            image_variant: g(&c.image_variant),
+            empty: g(&c.empty),
+            miss: g(&c.miss),
+            refused: g(&c.refused),
+            upstream: g(&c.upstream),
+        }
+    }
+
+    /// The last URLs not found in the archive (up to 100), oldest first.
+    pub fn recent_misses(&self) -> Vec<String> {
+        let m = self.shared.misses.lock().unwrap_or_else(|e| e.into_inner());
+        m.iter().cloned().collect()
     }
 
     /// Captures written so far.

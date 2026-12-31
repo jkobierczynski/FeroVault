@@ -68,15 +68,33 @@ pub fn detect(
 /// The first [`SCAN`] bytes of the decoded body, or None if it cannot be
 /// decoded.
 pub fn decode(content_encoding: Option<&str>, body: &[u8]) -> Option<Vec<u8>> {
+    decode_up_to(content_encoding, body, SCAN).map(|(d, _)| d)
+}
+
+/// The whole decoded body, if it decodes without error and is at most
+/// `limit` bytes.
+pub fn decode_all(content_encoding: Option<&str>, body: &[u8], limit: usize) -> Option<Vec<u8>> {
+    match decode_up_to(content_encoding, body, limit + 1) {
+        Some((d, true)) if d.len() <= limit => Some(d),
+        _ => None,
+    }
+}
+
+/// Up to `cap` decoded bytes, and whether decoding ended without error.
+fn decode_up_to(
+    content_encoding: Option<&str>,
+    body: &[u8],
+    cap: usize,
+) -> Option<(Vec<u8>, bool)> {
     let enc = content_encoding
         .unwrap_or("identity")
         .trim()
         .to_ascii_lowercase();
     let mut out = Vec::new();
-    let limit = SCAN as u64;
+    let limit = cap as u64;
     let r = match enc.as_str() {
         "" | "identity" => {
-            out.extend_from_slice(&body[..body.len().min(SCAN)]);
+            out.extend_from_slice(&body[..body.len().min(cap)]);
             Ok(0)
         }
         "gzip" | "x-gzip" => flate2::read::MultiGzDecoder::new(body)
@@ -109,7 +127,7 @@ pub fn decode(content_encoding: Option<&str>, body: &[u8]) -> Option<Vec<u8>> {
     if r.is_err() && out.is_empty() {
         return None;
     }
-    Some(out)
+    Some((out, r.is_ok()))
 }
 
 #[cfg(test)]

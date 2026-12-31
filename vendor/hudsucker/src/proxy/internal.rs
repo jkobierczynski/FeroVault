@@ -422,7 +422,11 @@ where
     ) -> Result<(), tungstenite::Error> {
         let uri = req.uri().clone();
 
-        #[cfg(any(feature = "rustls-client", feature = "native-tls-client"))]
+        #[cfg(any(
+            feature = "rustls-client",
+            feature = "native-tls-client",
+            feature = "websocket-tls"
+        ))]
         let (server_socket, _) = tokio_tungstenite::connect_async_tls_with_config(
             req,
             None,
@@ -431,7 +435,11 @@ where
         )
         .await?;
 
-        #[cfg(not(any(feature = "rustls-client", feature = "native-tls-client")))]
+        #[cfg(not(any(
+            feature = "rustls-client",
+            feature = "native-tls-client",
+            feature = "websocket-tls"
+        )))]
         let (server_socket, _) = tokio_tungstenite::connect_async(req).await?;
 
         let (server_sink, server_stream) = server_socket.split();

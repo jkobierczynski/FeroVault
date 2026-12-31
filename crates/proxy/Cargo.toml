@@ -20,11 +20,15 @@ ferovault-store = { path = "../store" }
 ferovault-urlnorm = { path = "../urlnorm" }
 flate2 = "1"
 http-body-util = "0.1"
-hudsucker = { version = "0.25", default-features = false, features = ["http2"] }
+hudsucker = { version = "0.25", default-features = false, features = ["http2", "websocket-tls"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "aws-lc-rs", "tls12", "logging"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
+serde_json = "1"
 thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
+tower-service = "0.3"
+aws-lc-rs = "1"
 # Same crate as hudsucker uses; this feature gives it a rustls connector for wss.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["rustls-tls-native-roots"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
@@ -36,6 +40,7 @@ ferovault-ca = { path = "../ca" }
 # ring as well, for the 1e0 hook test.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = "0.26"
+x509-parser = "0.18"
 time = "0.3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 tempfile = "3.27"

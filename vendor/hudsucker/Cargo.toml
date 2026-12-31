@@ -82,6 +82,7 @@ rustls-client = [
     "dep:hyper-rustls",
     "tokio-tungstenite/rustls-tls-webpki-roots",
 ]
+websocket-tls = ["tokio-tungstenite/__rustls-tls"]
 
 [lib]
 name = "hudsucker"

@@ -99,6 +99,13 @@ jobs:
             exit 1
           fi
 
+      # Record a page with Chrome, then replay it offline in a network
+      # namespace with only loopback (step 1f).
+      - name: replay end to end (Chrome, offline in a network namespace)
+        if: matrix.os == 'ubuntu-latest'
+        timeout-minutes: 15
+        run: ci/replay-e2e.sh
+
       # Install the CA in the real stores, check that the OS and Chrome
       # trust a leaf, remove it and check again. The arm64 image has no
       # Chrome.

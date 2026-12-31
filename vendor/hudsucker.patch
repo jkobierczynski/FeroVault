@@ -1,4 +1,13 @@
-diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -82,6 +82,7 @@
+     "dep:hyper-rustls",
+     "tokio-tungstenite/rustls-tls-webpki-roots",
+ ]
++websocket-tls = ["tokio-tungstenite/__rustls-tls"]
+ 
+ [lib]
+ name = "hudsucker"
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -166,6 +166,27 @@
@@ -29,7 +38,6 @@ diff -ruN a/src/lib.rs b/src/lib.rs
  }
  
  /// Handler for WebSocket messages.
-diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
 --- a/src/proxy/internal.rs
 +++ b/src/proxy/internal.rs
 @@ -35,7 +35,7 @@
@@ -80,3 +88,29 @@ diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
                              let mut server = match TcpStream::connect(authority.as_ref()).await {
                                  Ok(server) => server,
                                  Err(e) => {
+@@ -397,7 +422,11 @@
+     ) -> Result<(), tungstenite::Error> {
+         let uri = req.uri().clone();
+ 
+-        #[cfg(any(feature = "rustls-client", feature = "native-tls-client"))]
++        #[cfg(any(
++            feature = "rustls-client",
++            feature = "native-tls-client",
++            feature = "websocket-tls"
++        ))]
+         let (server_socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+             req,
+             None,
+@@ -406,7 +435,11 @@
+         )
+         .await?;
+ 
+-        #[cfg(not(any(feature = "rustls-client", feature = "native-tls-client")))]
++        #[cfg(not(any(
++            feature = "rustls-client",
++            feature = "native-tls-client",
++            feature = "websocket-tls"
++        )))]
+         let (server_socket, _) = tokio_tungstenite::connect_async(req).await?;
+ 
+         let (server_sink, server_stream) = server_socket.split();
