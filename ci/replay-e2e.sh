@@ -16,7 +16,7 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 export FEROVAULT_E2E_DIR=$dir
 
-bin=$(cargo test --locked -p ferovault-proxy --test browser_e2e --no-run 2>&1 \
+bin=$(cargo test --locked -p ferovault-proxy --test browser_e2e --no-run --color never 2>&1 \
   | sed -n 's/.*Executable tests\/browser_e2e\.rs (\(.*\))$/\1/p' | tail -n 1)
 [ -x "$bin" ] || { echo "::error title=replay e2e::test binary not found"; exit 1; }
 
