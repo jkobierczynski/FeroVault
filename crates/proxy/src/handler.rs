@@ -60,9 +60,23 @@ pub(crate) struct Shared {
     pub index: Arc<ReplayIndex>,
     pub mode: RwLock<Mode>,
     pub counters: Counters,
+    /// The last missed URLs, newest last.
+    pub misses: std::sync::Mutex<std::collections::VecDeque<String>>,
 }
 
+/// How many missed URLs are kept.
+pub(crate) const MISSES_KEPT: usize = 100;
+
 impl Shared {
+    fn missed(&self, url: &str) {
+        self.counters.miss.fetch_add(1, Ordering::Relaxed);
+        let mut m = self.misses.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() == MISSES_KEPT {
+            m.pop_front();
+        }
+        m.push_back(url.to_owned());
+    }
+
     pub fn mode(&self) -> Mode {
         *self.mode.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -257,7 +271,7 @@ impl Handler {
             s.counters.empty.fetch_add(1, Ordering::Relaxed);
             return r.into();
         }
-        s.counters.miss.fetch_add(1, Ordering::Relaxed);
+        s.missed(url.as_str());
         replay::not_archived(url.as_str(), is_document(&parts.method, &parts.headers)).into()
     }
 

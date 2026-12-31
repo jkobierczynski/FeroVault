@@ -323,7 +323,7 @@ async fn replay(dir: &std::path::Path, site: Option<&Site>) {
     // The beacon was recorded too, so it is replayed (exact), not answered
     // empty; empty answers are covered in tests/replay.rs.
     assert!(st.exact >= 5, "page, css, js, json, beacon: {st:?}");
-    assert_eq!(st.miss, 0, "{st:?}");
+    assert_eq!(st.miss, 0, "{st:?}, missed: {:?}", proxy.recent_misses());
     // Nothing reached the network.
     assert_eq!(st.upstream, 0, "{st:?}");
     if let (Some(s), Some(n)) = (site, conns) {

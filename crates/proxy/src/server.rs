@@ -160,6 +160,7 @@ impl RunningProxy {
                 upstream,
                 ..Default::default()
             },
+            misses: Default::default(),
         });
         let (stop, stopped) = oneshot::channel::<()>();
         let proxy = Proxy::builder()
@@ -230,6 +231,12 @@ impl RunningProxy {
             refused: g(&c.refused),
             upstream: g(&c.upstream),
         }
+    }
+
+    /// The last URLs not found in the archive (up to 100), oldest first.
+    pub fn recent_misses(&self) -> Vec<String> {
+        let m = self.shared.misses.lock().unwrap_or_else(|e| e.into_inner());
+        m.iter().cloned().collect()
     }
 
     /// Captures written so far.

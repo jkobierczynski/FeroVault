@@ -318,6 +318,12 @@ async fn unmatched_requests_get_empty_answers_or_not_archived() {
         .get("GET", "/never.js", &[("sec-fetch-dest", "script")], b"")
         .await;
     assert_eq!((g.status, g.body.len()), (404, 0));
+    let m = w.s.proxy.recent_misses();
+    assert_eq!(m.len(), 2, "{m:?}");
+    assert!(
+        m[0].ends_with("/never") && m[1].ends_with("/never.js"),
+        "{m:?}"
+    );
     quiet(&w);
 }
 
