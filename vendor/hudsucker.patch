@@ -1,0 +1,82 @@
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -166,6 +166,27 @@
+     ) -> impl Future<Output = bool> + Send {
+         async { true }
+     }
++
++    /// Whether a CONNECT request that is not intercepted may be tunnelled to
++    /// the upstream server.
++    ///
++    /// This is called with the first bytes the client sent after the
++    /// CONNECT, before any connection to the upstream server is made. A
++    /// tunnel is opened when [`should_intercept_connect`] or
++    /// [`should_intercept_tls`] returns `false`, and when the protocol is
++    /// neither HTTP nor TLS. If this returns `false`, the client connection
++    /// is closed instead. Defaults to `true` for all connections.
++    ///
++    /// [`should_intercept_connect`]: HttpHandler::should_intercept_connect
++    /// [`should_intercept_tls`]: HttpHandler::should_intercept_tls
++    fn should_tunnel(
++        &mut self,
++        _ctx: &HttpContext,
++        _req: &Request<Body>,
++        _first_bytes: &[u8],
++    ) -> impl Future<Output = bool> + Send {
++        async { true }
++    }
+ }
+ 
+ /// Handler for WebSocket messages.
+diff -ruN a/src/proxy/internal.rs b/src/proxy/internal.rs
+--- a/src/proxy/internal.rs
++++ b/src/proxy/internal.rs
+@@ -35,7 +35,7 @@
+     WebSocketStream,
+     tungstenite::{self, Message},
+ };
+-use tracing::{Instrument, Span, error, info_span, instrument, warn};
++use tracing::{Instrument, Span, debug, error, info_span, instrument, warn};
+ 
+ fn bad_request() -> Response<Body> {
+     Response::builder()
+@@ -231,6 +231,22 @@
+                                         .should_intercept_tls(&self.context(), start.client_hello())
+                                         .await
+                                     {
++                                        if !self
++                                            .http_handler
++                                            .should_tunnel(
++                                                &self.context(),
++                                                &req,
++                                                &buffer[..bytes_read],
++                                            )
++                                            .await
++                                        {
++                                            debug!(
++                                                "Tunnel to {} refused by the handler",
++                                                authority
++                                            );
++                                            return;
++                                        }
++
+                                         let mut server =
+                                             match TcpStream::connect(authority.as_ref()).await {
+                                                 Ok(server) => server,
+@@ -307,6 +323,15 @@
+                                 }
+                             }
+ 
++                            if !self
++                                .http_handler
++                                .should_tunnel(&self.context(), &req, &buffer[..bytes_read])
++                                .await
++                            {
++                                debug!("Tunnel to {} refused by the handler", authority);
++                                return;
++                            }
++
+                             let mut server = match TcpStream::connect(authority.as_ref()).await {
+                                 Ok(server) => server,
+                                 Err(e) => {

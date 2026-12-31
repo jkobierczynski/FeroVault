@@ -44,7 +44,8 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          missing=$(git ls-files '*.rs' '*.ts' '*.js' | while read -r f; do
+          # vendor/ holds third-party code under its own licence.
+          missing=$(git ls-files '*.rs' '*.ts' '*.js' ':!:vendor/**' | while read -r f; do
             head -n 3 "$f" | grep -q 'SPDX-License-Identifier: GPL-3.0-or-later' || echo "$f"
           done)
           if [ -n "$missing" ]; then
@@ -126,6 +127,9 @@ jobs:
 
       - name: audit
         run: cargo audit --deny warnings
+
+      - name: vendored hudsucker is 0.25.0 plus our patch
+        run: ci/check-vendor.sh
 
   # The workspace must keep building with the minimum supported Rust
   # version (rust-version in Cargo.toml).

@@ -11,3 +11,11 @@ publish = false
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# A normal dependency from 1e on; 1e0 only tests the patched hook.
+hudsucker = { version = "0.25", default-features = false }
+ferovault-ca = { path = "../ca" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+time = "0.3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
