@@ -227,6 +227,15 @@ pub(crate) fn read_loose(root: &Path, h: &Hash) -> Result<Vec<u8>> {
     verify(h, codec::decode(codec, data, raw_len)?)
 }
 
+/// Codec and content length from a loose blob header.
+pub(crate) fn parse_loose_header(head: &[u8]) -> Option<(Codec, u64)> {
+    if head.len() < LOOSE_HEADER as usize || &head[..4] != LOOSE_MAGIC {
+        return None;
+    }
+    let codec = Codec::from_u8(head[4]).ok()?;
+    Some((codec, u64::from_le_bytes(head[5..13].try_into().ok()?)))
+}
+
 pub(crate) fn loose_stored_len(stored: usize) -> u64 {
     LOOSE_HEADER + stored as u64
 }
