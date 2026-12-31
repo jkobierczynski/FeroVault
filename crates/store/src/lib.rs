@@ -10,13 +10,15 @@
 //! <root>/store.lock          held while a Store is open
 //! <root>/index.sqlite        captures, exchanges, blob locations, refcounts
 //! <root>/blobs/ab/<hash>     loose blobs (at least `pack_threshold` bytes stored)
+//! <root>/blobs/spool/       bodies being streamed in ([`Spool`]), temporary
 //! <root>/packs/<id>.pack     small blobs, appended
 //! <root>/captures.log        every capture added and deleted
 //! ```
 //!
 //! # Write order
 //!
-//! A capture is written in a [`Batch`]: bodies first ([`Batch::put`]), then
+//! A capture is written in a [`Batch`]: bodies first ([`Batch::put`], or
+//! [`Batch::put_spooled`] for a body streamed into a [`Spool`]), then
 //! [`Batch::commit`] writes the manifest blob, makes every file durable, and
 //! only then records it all in one SQLite transaction. The index never
 //! points at data that is not on disk. A crash before the commit leaves
@@ -42,6 +44,7 @@ mod index;
 mod log;
 mod manifest;
 mod rebuild;
+mod spool;
 
 #[cfg(test)]
 mod crash_tests;
@@ -57,6 +60,7 @@ pub use gc::{GcOptions, GcReport};
 pub use hash::{Hash, ParseHashError};
 pub use manifest::{Attachment, Exchange, Header, HeaderValue, MANIFEST_VERSION, Manifest};
 pub use rebuild::RebuildReport;
+pub use spool::{Spool, Spooled};
 
 use files::{ActivePack, Location};
 use log::{Log, Record};
@@ -400,6 +404,12 @@ impl Store {
         }
     }
 
+    /// Start a streaming blob write, for a body that may be too large to
+    /// hold in memory. Store the result with [`Batch::put_spooled`].
+    pub fn spool(&self) -> Spool {
+        Spool::new(self.inner.clone())
+    }
+
     /// Read a blob and check it against its hash.
     pub fn get(&self, h: &Hash) -> Result<Vec<u8>> {
         let locate = || {
@@ -720,15 +730,75 @@ impl Batch {
             return Ok(h);
         }
         let enc = codec::encode(data);
-        let raw = data.len() as u64;
+        self.stage(h, &enc, data.len() as u64)?;
+        Ok(h)
+    }
+
+    /// Store a finished [`Spool`] and return its hash. Content that is
+    /// already stored is not written again, and the spool file is removed.
+    pub fn put_spooled(&mut self, mut s: Spooled) -> Result<Hash> {
+        let inner = self.inner.clone();
+        inner.fail.check(FailPoint::Poisoned)?;
+        let h = s.hash();
+        let Some(path) = s.take_path() else {
+            let data = match &mut s.data {
+                spool::SpooledData::Memory(v) => std::mem::take(v),
+                spool::SpooledData::File(_) => {
+                    return Err(Error::Corrupt("spool file already taken".into()));
+                }
+            };
+            return self.put(&data);
+        };
+        let gone = |r| {
+            let _ = fs::remove_file(&path);
+            r
+        };
+        if self.staged.contains_key(&h) {
+            return gone(Ok(h));
+        }
+        inner.pin(h);
+        self.pinned.push(h);
+        match inner.db_has(&h) {
+            Ok(true) => return gone(Ok(h)),
+            Ok(false) => {}
+            Err(e) => return gone(Err(e)),
+        }
+        match files::adopt_spool(
+            &inner.root,
+            &h,
+            &path,
+            s.len(),
+            inner.opts.pack_threshold,
+            &inner.fail,
+        )? {
+            files::Adopted::Loose { dir, codec, stored } => {
+                self.dirs.insert(dir);
+                self.staged.insert(
+                    h,
+                    Staged {
+                        loc: Location::Loose,
+                        stored: files::loose_stored_len(stored as usize),
+                        raw: s.len(),
+                        codec,
+                    },
+                );
+            }
+            files::Adopted::Small(enc) => self.stage(h, &enc, s.len())?,
+        }
+        Ok(h)
+    }
+
+    /// Write an encoded blob to a loose file or a pack and stage it.
+    fn stage(&mut self, h: Hash, enc: &codec::Encoded<'_>, raw: u64) -> Result<()> {
+        let inner = self.inner.clone();
         let (loc, stored) = if enc.data.len() >= inner.opts.pack_threshold {
-            let dir = files::write_loose(&inner.root, &h, &enc, raw, &inner.fail)?;
+            let dir = files::write_loose(&inner.root, &h, enc, raw, &inner.fail)?;
             self.dirs.insert(dir);
             (Location::Loose, files::loose_stored_len(enc.data.len()))
         } else {
             let mut w = inner.pack.lock().expect("pack lock");
             let (id, offset, end) =
-                w.append(&inner.root, &inner.opts, &h, &enc, raw, &inner.fail)?;
+                w.append(&inner.root, &inner.opts, &h, enc, raw, &inner.fail)?;
             if !self.packs.contains_key(&id) {
                 *inner
                     .batch_packs
@@ -750,7 +820,7 @@ impl Batch {
                 codec: enc.codec,
             },
         );
-        Ok(h)
+        Ok(())
     }
 
     /// Write the manifest, make everything durable and record the capture.

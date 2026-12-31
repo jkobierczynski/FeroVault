@@ -47,6 +47,9 @@ pub enum Resp {
     },
     /// Close the connection without an answer.
     Hangup,
+    /// `len` bytes from [`Gen`] with this seed, made while writing, so
+    /// the test itself never holds the body.
+    Generated { len: u64, seed: u32 },
     /// Chunked, each chunk after its delay.
     Stream {
         content_type: &'static str,
@@ -229,6 +232,21 @@ pub async fn write_response<S: AsyncWrite + Unpin>(s: &mut S, r: Resp) -> std::i
             s.write_all(head.as_bytes()).await?;
             s.write_all(&body).await?;
         }
+        Resp::Generated { len, seed } => {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {len}\r\n\r\n"
+            );
+            s.write_all(head.as_bytes()).await?;
+            let mut g = Gen::new(seed);
+            let mut buf = vec![0u8; 64 << 10];
+            let mut left = len;
+            while left > 0 {
+                let n = left.min(buf.len() as u64) as usize;
+                g.fill(&mut buf[..n]);
+                s.write_all(&buf[..n]).await?;
+                left -= n as u64;
+            }
+        }
         Resp::Stream {
             content_type,
             chunks,
@@ -250,6 +268,24 @@ pub async fn write_response<S: AsyncWrite + Unpin>(s: &mut S, r: Resp) -> std::i
         }
     }
     s.flush().await
+}
+
+/// A deterministic byte stream (xorshift), incompressible.
+pub struct Gen(u32);
+
+impl Gen {
+    pub fn new(seed: u32) -> Self {
+        Self(seed.wrapping_mul(2_654_435_761) | 1)
+    }
+
+    pub fn fill(&mut self, out: &mut [u8]) {
+        for b in out {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            *b = self.0 as u8;
+        }
+    }
 }
 
 // --------------------------------------------------------------- client

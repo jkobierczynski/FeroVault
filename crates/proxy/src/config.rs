@@ -72,7 +72,10 @@ pub struct ProxyConfig {
     pub params: ParamLists,
     /// Largest response body kept. Larger bodies still reach the browser
     /// in full; the exchange is recorded without its body.
-    pub max_body: usize,
+    pub max_body: u64,
+    /// Response bodies longer than this are written to disk while they
+    /// stream, instead of being held in memory.
+    pub spill_body_at: usize,
     /// Largest request body kept.
     pub max_request_body: usize,
     /// A page's capture is written once this long has passed without a
@@ -99,7 +102,8 @@ impl Default for ProxyConfig {
             never_intercept: Vec::new(),
             trackers: Trackers::default(),
             params: ParamLists::default(),
-            max_body: 64 << 20,
+            max_body: 4 << 30,
+            spill_body_at: 1 << 20,
             max_request_body: 4 << 20,
             page_idle: Duration::from_secs(10),
             upstream: Upstream::Platform,

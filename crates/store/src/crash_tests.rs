@@ -38,6 +38,15 @@ fn bodies() -> HashMap<&'static str, Vec<u8>> {
         ("big", noise(2, 10_000)),
         ("js", noise(3, 1500)),
         ("png", noise(4, 1200)),
+        // Streamed through a spool (names starting with `s_`):
+        // incompressible, so a raw loose file;
+        ("s_noise", noise(5, 9000)),
+        // repeats, so a compressed loose file;
+        ("s_mixed", noise(6, 3000).repeat(4)),
+        // compresses below the pack threshold, so it goes to a pack;
+        ("s_text", "<li>item</li>".repeat(2000).into_bytes()),
+        // the same content as `big`, so it is not written again.
+        ("s_big", noise(2, 10_000)),
     ])
 }
 
@@ -46,7 +55,15 @@ fn capture(store: &Store, url: &str, names: &[&str]) -> Result<CaptureId> {
     let mut batch = store.batch();
     let mut m = Manifest::new(url, 1_700_000_000_000);
     for n in names {
-        let h = batch.put(&b[n])?;
+        let h = if n.starts_with("s_") {
+            let mut s = store.spool();
+            for piece in b[n].chunks(700) {
+                s.write(piece)?;
+            }
+            batch.put_spooled(s.finish()?)?
+        } else {
+            batch.put(&b[n])?
+        };
         m.exchanges.push(Exchange {
             started_at: 1_700_000_000_000,
             method: "GET".into(),
@@ -64,8 +81,14 @@ fn capture(store: &Store, url: &str, names: &[&str]) -> Result<CaptureId> {
 
 /// The workload: the page URL of each capture names its bodies.
 const A: (&str, &[&str]) = ("https://a.example/", &["html", "css", "shared", "big"]);
-const B: (&str, &[&str]) = ("https://b.example/", &["shared", "big", "js"]);
-const C: (&str, &[&str]) = ("https://c.example/", &["html", "css", "png"]);
+const B: (&str, &[&str]) = (
+    "https://b.example/",
+    &["shared", "big", "js", "s_noise", "s_big"],
+);
+const C: (&str, &[&str]) = (
+    "https://c.example/",
+    &["html", "css", "png", "s_mixed", "s_text"],
+);
 
 fn workload(store: &Store) -> Result<()> {
     let a = capture(store, A.0, A.1)?;
@@ -159,6 +182,63 @@ fn temp_files(dir: &Path) -> usize {
             }
         })
         .sum()
+}
+
+/// The streamed bodies of the workload end up where their comments say.
+#[test]
+fn streamed_bodies_take_each_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_with(dir.path(), opts()).unwrap();
+    capture(&store, A.0, A.1).unwrap();
+    capture(&store, B.0, B.1).unwrap();
+    capture(&store, C.0, C.1).unwrap();
+    let b = bodies();
+    let at = |n: &str| {
+        let db = store.inner.db();
+        index::blob_location(&db, &Hash::of(&b[n]))
+            .unwrap()
+            .unwrap()
+    };
+    let loose_codec = |n: &str| {
+        files::inspect_loose(store.root(), &Hash::of(&b[n]))
+            .unwrap()
+            .2
+    };
+    assert_eq!(at("s_noise"), Location::Loose);
+    assert_eq!(loose_codec("s_noise"), codec::Codec::Raw as u8);
+    assert_eq!(at("s_mixed"), Location::Loose);
+    assert_eq!(loose_codec("s_mixed"), codec::Codec::Zstd as u8);
+    assert!(matches!(at("s_text"), Location::Pack { .. }));
+    assert_eq!(Hash::of(&b["s_big"]), Hash::of(&b["big"]));
+    for n in ["s_noise", "s_mixed", "s_text", "s_big"] {
+        assert_eq!(store.get(&Hash::of(&b[n])).unwrap(), b[n], "{n}");
+    }
+    assert_eq!(temp_files(&store.root().join("blobs")), 0);
+}
+
+#[test]
+fn dropped_spools_leave_no_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_with(dir.path(), opts()).unwrap();
+    let mut s = store.spool();
+    s.write(&noise(7, 5000)).unwrap();
+    assert!(s.on_disk());
+    assert_eq!(temp_files(&store.root().join("blobs")), 1);
+    drop(s);
+    assert_eq!(temp_files(&store.root().join("blobs")), 0);
+    let mut s = store.spool();
+    s.write(&noise(7, 5000)).unwrap();
+    let done = s.finish().unwrap();
+    assert_eq!(done.head(10).unwrap(), noise(7, 5000)[..10]);
+    drop(done);
+    assert_eq!(temp_files(&store.root().join("blobs")), 0);
+    // Small spools never touch the disk.
+    let mut s = store.spool();
+    s.write(b"small").unwrap();
+    let done = s.finish().unwrap();
+    assert!(!done.on_disk());
+    let mut batch = store.batch();
+    assert_eq!(batch.put_spooled(done).unwrap(), Hash::of(b"small"));
 }
 
 #[test]

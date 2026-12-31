@@ -52,6 +52,12 @@ pub(crate) fn encode(raw: &[u8]) -> Encoded<'_> {
     }
 }
 
+/// zstd-compress `src` into `dst` at the same level as [`encode`].
+pub(crate) fn encode_stream(src: impl std::io::Read, dst: impl std::io::Write) -> Result<()> {
+    zstd::stream::copy_encode(src, dst, LEVEL)?;
+    Ok(())
+}
+
 /// Undo [`encode`]. `raw_len` is the expected decoded length.
 pub(crate) fn decode(codec: Codec, data: Vec<u8>, raw_len: u64) -> Result<Vec<u8>> {
     let out = match codec {

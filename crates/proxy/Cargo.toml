@@ -28,6 +28,7 @@ serde_json = "1"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 tower-service = "0.3"
+tokio-util = "0.7"
 aws-lc-rs = "1"
 # Same crate as hudsucker uses; this feature gives it a rustls connector for wss.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["rustls-tls-native-roots"] }
