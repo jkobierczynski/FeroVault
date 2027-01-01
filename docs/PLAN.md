@@ -123,6 +123,7 @@ Exit test: scheduled crawls run and the disk reserve holds.
 | 2b | M | `crawler` HTTP engine: queue in SQLite, depth/max pages, robots.txt, per-host rate limit, 429/503 back-off, resume after restart; fetches through the proxy | Crawl of a local test site is resumable and polite |
 | 2c | M | `crawler` Chromium engine (optional, restricted process), scroll and network-idle, automatic engine selection, recording at device pixel ratio 2, per-site consent cookie or dismiss step | JS test site captured by Chromium, static one by HTTP; a fixture consent dialog is not in the capture |
 | 2d | S | Scheduler: cron and adaptive intervals | Jobs run on time across restarts |
+| 2d1 | S | Scheduler: a run missed while the server was down is skipped, not caught up (decision after 2d); a 5-minute grace | The missed run is skipped and in the history; a restart within the grace still runs it |
 | 2e | M | `compare` steps 1 to 3 (conditional request, hash, text with ignored regions), noise suggestions | Fixture pairs give expected diffs |
 | 2f | M | `compare` steps 4 and 5 (structure, visual with highlighted areas), whole-site comparison | Visual diff on fixed-size screenshots |
 | 2g | S | Alerts: console, email, webhook, syslog, RSS | Each sink has an integration test |

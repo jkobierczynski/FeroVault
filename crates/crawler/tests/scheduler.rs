@@ -158,8 +158,9 @@ async fn cron_runs_on_time_across_restarts() {
         vec!["2026-01-01T03:00:00Z", "2026-01-02T03:00:00Z"]
     );
     drop(s);
-    // Down from 2 January 12:00 to 4 January 10:00: the runs of 3 and 4
-    // January were missed. One catch-up run at start, then on time again.
+    // Down from 2 January 12:00 to 4 January 10:00: the run of 3 January
+    // was missed (and the one of 4 January fell in the downtime too). It is
+    // skipped, not caught up: the next run is on time, on the 5th.
     let s = session(
         &db,
         nightly("0 3 * * *"),
@@ -168,37 +169,41 @@ async fn cron_runs_on_time_across_restarts() {
     );
     assert_eq!(
         s.run().await,
-        vec![
-            "2026-01-04T10:00:00Z",
-            "2026-01-05T03:00:00Z",
-            "2026-01-06T03:00:00Z"
-        ]
+        vec!["2026-01-05T03:00:00Z", "2026-01-06T03:00:00Z"]
     );
     let h = s.sched.history().unwrap();
     assert_eq!(h.len(), 5);
-    assert_eq!(
-        h[2].due.to_string(),
-        "2026-01-03T03:00:00Z",
-        "the catch-up run was due on the 3rd"
-    );
+    assert_eq!(h[2].due.to_string(), "2026-01-03T03:00:00Z");
+    assert!(h[2].skipped, "the missed run is in the history as skipped");
+    assert_eq!(h.iter().filter(|r| r.skipped).count(), 1);
     assert!(h.iter().all(|r| r.ended.is_some()));
 }
 
-/// Control: without the stored state (a fresh database) the missed run is
-/// not caught up, so the test above depends on it.
+/// A restart within the grace time still runs the missed run; the control
+/// just past it skips it.
 #[tokio::test]
-async fn control_without_state_nothing_is_caught_up() {
-    let dir = tempfile::tempdir().unwrap();
-    let s = session(
-        &dir.path().join("fresh.db"),
-        nightly("0 3 * * *"),
-        "2026-01-04T10:00:00Z",
-        "2026-01-06T12:00:00Z",
-    );
+async fn a_restart_at_the_scheduled_minute_still_runs() {
+    let mut got = Vec::new();
+    for restart in ["2026-01-02T03:04:00Z", "2026-01-02T03:06:00Z"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.db");
+        let s = session(
+            &db,
+            nightly("0 3 * * *"),
+            "2026-01-01T12:00:00Z",
+            "2026-01-01T13:00:00Z",
+        );
+        assert!(s.run().await.is_empty());
+        drop(s);
+        let s = session(&db, nightly("0 3 * * *"), restart, "2026-01-02T12:00:00Z");
+        got.push(s.run().await);
+    }
     assert_eq!(
-        s.run().await,
-        vec!["2026-01-05T03:00:00Z", "2026-01-06T03:00:00Z"]
+        got[0],
+        vec!["2026-01-02T03:04:00Z"],
+        "within the grace time"
     );
+    assert!(got[1].is_empty(), "past the grace time: {:?}", got[1]);
 }
 
 #[tokio::test]
@@ -329,7 +334,12 @@ async fn adaptive_interval_follows_changes_and_survives_a_restart() {
     drop(s);
     // Restarted at 05:00: it still runs at 07:15 with the 4h interval, then
     // 8h (the cap) and, after a change, 4h.
-    let s = session(&db, p, "2026-01-01T05:00:00Z", "2026-01-02T05:00:00Z");
+    let s = session(
+        &db,
+        p.clone(),
+        "2026-01-01T05:00:00Z",
+        "2026-01-02T05:00:00Z",
+    );
     s.runner
         .changed
         .lock()
@@ -344,6 +354,13 @@ async fn adaptive_interval_follows_changes_and_survives_a_restart() {
             "2026-01-02T03:30:00Z"
         ]
     );
+    drop(s);
+    // Down from 05:00 until 12:00 on the 2nd: the run due at 07:35 is
+    // skipped, and the next comes one interval (4h) after the restart.
+    let s = session(&db, p, "2026-01-02T12:00:00Z", "2026-01-02T18:00:00Z");
+    assert_eq!(s.run().await, vec!["2026-01-02T16:00:00Z"]);
+    let h = s.sched.history().unwrap();
+    assert!(h[h.len() - 2].skipped && !h[h.len() - 1].skipped);
 }
 
 #[tokio::test]
