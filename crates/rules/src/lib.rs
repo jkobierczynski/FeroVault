@@ -25,6 +25,7 @@ mod dryrun;
 pub mod schema;
 pub mod units;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
@@ -34,8 +35,8 @@ use scraper::Selector;
 pub use criteria::{Facts, Page, Role, Verdict};
 pub use dryrun::{DryRun, Outcome, Row, Sample, Sampled, Sampler, Seen, dry_run};
 pub use schema::{
-    Collection, Compare, Crawl, Criteria, Engine, Keep, Replay, Retain, RuleSpec, RulesFile,
-    ThinStep,
+    AlertSpec, Collection, Compare, ConsoleSink, Crawl, Criteria, EmailSink, Engine, FACILITIES,
+    Keep, Replay, Retain, RssSink, RuleSpec, RulesFile, SmtpTls, SyslogSink, ThinStep, WebhookSink,
 };
 
 /// Index of a rule in its [`RuleSet`], top first.
@@ -193,7 +194,7 @@ impl RuleSet {
             }
         }
         let mut rules = Vec::new();
-        let mut rule_names = std::collections::HashSet::new();
+        let mut rule_names = HashSet::new();
         for (i, r) in file.rules.iter().enumerate() {
             let at = if r.name.trim().is_empty() {
                 p.add(format!("rule[{i}]"), "the name is empty");
@@ -361,6 +362,7 @@ impl RuleSet {
                 },
             });
         }
+        check_alerts(&file, &rule_names, &mut p);
         if !p.0.is_empty() {
             return Err(Error::Invalid(p.0));
         }
@@ -475,6 +477,200 @@ fn is_language_tag(l: &str) -> bool {
     (2..=8).contains(&first.len())
         && first.chars().all(|c| c.is_ascii_alphabetic())
         && parts.all(|p| (1..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port`, with a host that is not
+/// empty.
+pub(crate) fn is_host_port(s: &str) -> bool {
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let Some((h, after)) = rest.split_once(']') else {
+            return false;
+        };
+        match after {
+            "" => (h, None),
+            a => match a.strip_prefix(':') {
+                Some(p) => (h, Some(p)),
+                None => return false,
+            },
+        }
+    } else {
+        match s.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (s, None),
+        }
+    };
+    !host.is_empty()
+        && !host.contains(['/', ' ', '@', '[', ']'])
+        && (s.starts_with('[') || !host.contains(':'))
+        && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0))
+}
+
+/// A mail address, bare or as `Name <address>`: one `@` with text on
+/// both sides. The mail server has the last word.
+fn is_mailbox(s: &str) -> bool {
+    let a = match (s.rfind('<'), s.strip_suffix('>')) {
+        (Some(i), Some(_)) => &s[i + 1..s.len() - 1],
+        _ => s,
+    };
+    let Some((local, domain)) = a.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !a
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "<>,;".contains(c))
+}
+
+fn is_env_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn check_alerts(file: &RulesFile, rule_names: &HashSet<&str>, p: &mut Problems) {
+    if let Some(u) = &file.console_url {
+        let ok = url::Url::parse(u).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+        if !ok {
+            p.add(
+                "console_url",
+                format!("{u:?} is not an http or https address"),
+            );
+        }
+    }
+    let mut names = HashSet::new();
+    for (i, a) in file.alerts.iter().enumerate() {
+        let at = if a.name.trim().is_empty() {
+            p.add(format!("alert[{i}]"), "the name is empty");
+            format!("alert[{i}]")
+        } else {
+            if !names.insert(a.name.as_str()) {
+                p.add(format!("alert {:?}", a.name), "the name is used twice");
+            }
+            format!("alert {:?}", a.name)
+        };
+        for (j, r) in a.rules.iter().enumerate() {
+            if !rule_names.contains(r.as_str()) {
+                p.add(format!("{at}: rules[{j}]"), format!("no rule named {r:?}"));
+            }
+        }
+        let sinks = [
+            a.console.is_some(),
+            a.email.is_some(),
+            a.webhook.is_some(),
+            a.syslog.is_some(),
+            a.rss.is_some(),
+        ];
+        match sinks.iter().filter(|s| **s).count() {
+            1 => {}
+            0 => p.add(
+                &at,
+                "needs one of [alert.console], [alert.email], [alert.webhook], [alert.syslog] or [alert.rss]",
+            ),
+            _ => p.add(&at, "has more than one sink; use one [[alert]] per sink"),
+        }
+        if let Some(e) = &a.email {
+            if !is_host_port(&e.smtp) {
+                p.add(
+                    format!("{at}: email.smtp"),
+                    format!("{:?} is not host or host:port", e.smtp),
+                );
+            }
+            if !is_mailbox(&e.from) {
+                p.add(
+                    format!("{at}: email.from"),
+                    format!("{:?} is not a mail address", e.from),
+                );
+            }
+            if e.to.is_empty() {
+                p.add(format!("{at}: email.to"), "needs at least one address");
+            }
+            for (j, t) in e.to.iter().enumerate() {
+                if !is_mailbox(t) {
+                    p.add(
+                        format!("{at}: email.to[{j}]"),
+                        format!("{t:?} is not a mail address"),
+                    );
+                }
+            }
+            if e.user.is_some() != e.password_env.is_some() {
+                p.add(format!("{at}: email"), "user and password_env go together");
+            }
+            if e.user.is_some() && e.tls == SmtpTls::None {
+                p.add(
+                    format!("{at}: email.tls"),
+                    "a password is never sent without encryption; use \"starttls\" or \"tls\"",
+                );
+            }
+            if let Some(v) = &e.password_env
+                && !is_env_name(v)
+            {
+                p.add(
+                    format!("{at}: email.password_env"),
+                    format!("{v:?} is not a variable name"),
+                );
+            }
+        }
+        if let Some(w) = &a.webhook {
+            let ok = url::Url::parse(&w.url)
+                .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some());
+            if !ok {
+                p.add(
+                    format!("{at}: webhook.url"),
+                    format!("{:?} is not an http or https address", w.url),
+                );
+            }
+            if let Some(v) = &w.secret_env
+                && !is_env_name(v)
+            {
+                p.add(
+                    format!("{at}: webhook.secret_env"),
+                    format!("{v:?} is not a variable name"),
+                );
+            }
+        }
+        if let Some(s) = &a.syslog {
+            if let Some(addr) = &s.address {
+                let ok = if let Some(hp) = addr
+                    .strip_prefix("udp://")
+                    .or_else(|| addr.strip_prefix("tcp://"))
+                {
+                    let has_port = if hp.starts_with('[') {
+                        hp.contains("]:")
+                    } else {
+                        hp.contains(':')
+                    };
+                    is_host_port(hp) && has_port
+                } else {
+                    addr.strip_prefix("unix:")
+                        .is_some_and(|p| p.starts_with('/'))
+                };
+                if !ok {
+                    p.add(
+                        format!("{at}: syslog.address"),
+                        format!("{addr:?} is not udp://host:port, tcp://host:port or unix:/path"),
+                    );
+                }
+            }
+            if let Some(f) = &s.facility
+                && !schema::FACILITIES.contains(&f.as_str())
+            {
+                p.add(
+                    format!("{at}: syslog.facility"),
+                    format!("{f:?} is not a syslog facility"),
+                );
+            }
+        }
+        if let Some(r) = &a.rss {
+            if r.file.as_os_str().is_empty() {
+                p.add(format!("{at}: rss.file"), "is empty");
+            }
+            if r.items.is_some_and(|n| !(1..=1000).contains(&n)) {
+                p.add(format!("{at}: rss.items"), "must be 1 to 1000");
+            }
+        }
+    }
 }
 
 fn check_retain(at: &str, r: &Retain, p: &mut Problems) {

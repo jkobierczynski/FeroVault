@@ -23,6 +23,42 @@ fn name(set: &RuleSet, d: &Decision) -> Option<String> {
     d.rule().map(|r| set.rule(r).name.clone())
 }
 
+/// The alert example in DESIGN.md, added to the rule example, must load.
+#[test]
+fn the_design_alert_example_loads() {
+    let design =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/DESIGN.md"))
+            .unwrap()
+            .replace("\r\n", "\n");
+    let block = |heading: &str| {
+        let start = design.find(heading).unwrap();
+        design[start..]
+            .split("```toml\n")
+            .nth(1)
+            .and_then(|b| b.split("```").next())
+            .unwrap()
+            .to_owned()
+    };
+    // console_url is a top-level key: it goes before the rule tables.
+    let text = block("**Alerts.**") + &block("## Archive rules");
+    let set = rules(&text);
+    let names: Vec<&str> = set.file().alerts.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "advisories by mail",
+            "console",
+            "chat",
+            "log server",
+            "feed"
+        ]
+    );
+    assert_eq!(
+        set.file().console_url.as_deref(),
+        Some("https://ferovault.lan:8443")
+    );
+}
+
 /// The example in DESIGN.md must stay a valid rule file.
 #[test]
 fn the_design_example_loads() {
@@ -136,6 +172,106 @@ thinning = [{ one_per = "1d" }, { within = "7d" }]
     ] {
         assert!(at.contains(&want), "missing {want:?} in {p:#?}");
     }
+}
+
+#[test]
+fn alert_settings_are_checked() {
+    let good = r#"
+console_url = "https://ferovault.lan:8443"
+
+[[rule]]
+name = "news"
+include = ["news.example"]
+
+[[alert]]
+name = "log"
+[alert.console]
+
+[[alert]]
+name = "mail"
+rules = ["news"]
+[alert.email]
+smtp = "smtp.example.com:587"
+user = "fv"
+password_env = "FV_SMTP"
+from = "FeroVault <fv@example.com>"
+to = ["me@example.com"]
+
+[[alert]]
+name = "hook"
+[alert.webhook]
+url = "https://hooks.example/x"
+secret_env = "FV_HOOK"
+
+[[alert]]
+name = "syslog"
+[alert.syslog]
+address = "udp://[::1]:514"
+facility = "local3"
+
+[[alert]]
+name = "feed"
+[alert.rss]
+file = "/var/lib/ferovault/changes.xml"
+items = 20
+"#;
+    let set = RuleSet::parse(good).unwrap();
+    assert_eq!(set.file().alerts.len(), 5);
+    assert_eq!(
+        set.file().alerts[1].email.as_ref().unwrap().tls,
+        ferovault_rules::SmtpTls::Starttls
+    );
+    // The same file, with one mistake in each alert.
+    let bad = good
+        .replace("console_url = \"https://", "console_url = \"ftp://")
+        .replace("rules = [\"news\"]", "rules = [\"olds\"]")
+        .replace(
+            "to = [\"me@example.com\"]",
+            "to = [\"me at example.com\"]\ntls = \"none\"",
+        )
+        .replace("https://hooks.example/x", "hooks.example/x")
+        .replace("\"udp://[::1]:514\"", "\"udp://[::1]\"")
+        .replace("\"local3\"", "\"local9\"")
+        .replace("items = 20", "items = 0")
+        .replace(
+            "name = \"log\"\n[alert.console]",
+            "name = \"log\"\n[alert.console]\n[alert.rss]\nfile = \"x\"",
+        )
+        + "\n[[alert]]\nname = \"hook\"\n";
+    let Error::Invalid(p) = RuleSet::parse(&bad).unwrap_err() else {
+        panic!()
+    };
+    let at: Vec<&str> = p.iter().map(|p| p.at.as_str()).collect();
+    let want = [
+        "console_url",
+        "alert \"log\"",
+        "alert \"mail\": rules[0]",
+        "alert \"mail\": email.to[0]",
+        "alert \"mail\": email.tls",
+        "alert \"hook\": webhook.url",
+        "alert \"syslog\": syslog.address",
+        "alert \"syslog\": syslog.facility",
+        "alert \"feed\": rss.items",
+        // The second "hook": the name is used twice, and it has no sink.
+        "alert \"hook\"",
+    ];
+    for w in want {
+        assert!(at.contains(&w), "missing {w:?} in {p:#?}");
+    }
+    assert_eq!(
+        at.iter().filter(|a| **a == "alert \"hook\"").count(),
+        2,
+        "{p:#?}"
+    );
+    assert_eq!(p.len(), want.len() + 1, "{p:#?}");
+    // An unknown key in a sink table is refused.
+    let typo = good.replace("secret_env", "secret");
+    assert!(
+        RuleSet::parse(&typo)
+            .unwrap_err()
+            .to_string()
+            .contains("secret")
+    );
 }
 
 #[test]
