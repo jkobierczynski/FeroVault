@@ -28,7 +28,9 @@ fn name(set: &RuleSet, d: &Decision) -> Option<String> {
 fn the_design_example_loads() {
     let design =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/DESIGN.md"))
-            .unwrap();
+            .unwrap()
+            // Windows checkouts may have CRLF line ends.
+            .replace("\r\n", "\n");
     let start = design.find("## Archive rules").unwrap();
     let block = &design[start..];
     let toml = block
