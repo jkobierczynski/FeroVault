@@ -64,6 +64,8 @@ struct Page {
     page_url: String,
     captured_at: i64,
     exchanges: Vec<Recorded>,
+    /// Files added by the crawler, such as a screenshot: (kind, bytes).
+    attachments: Vec<(String, Vec<u8>)>,
     last: Instant,
 }
 
@@ -148,6 +150,7 @@ impl Recorder {
                             page_url: r.url.clone(),
                             captured_at: r.started_at,
                             exchanges: Vec::new(),
+                            attachments: Vec::new(),
                             last: Instant::now(),
                         },
                     );
@@ -160,6 +163,24 @@ impl Recorder {
             p.exchanges.push(r);
         }
         self.end();
+    }
+
+    /// Add a file to the open capture of `page_url`. False when no capture
+    /// of that page is open (it was written already, or never started).
+    pub fn attach(&self, page_url: &str, kind: &str, data: Vec<u8>) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(id) = s.by_url.get(page_url).copied() else {
+            return false;
+        };
+        match s.pages.get_mut(&id) {
+            Some(p) if p.page_url == page_url => {
+                p.attachments.retain(|(k, _)| k != kind);
+                p.attachments.push((kind.to_owned(), data));
+                p.last = Instant::now();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Captures written so far.
@@ -403,6 +424,11 @@ fn commit(
     }
     if m.exchanges.is_empty() {
         return Ok(None);
+    }
+    for (kind, data) in p.attachments {
+        let hash = batch.put(&data)?;
+        m.attachments
+            .push(ferovault_store::Attachment { kind, hash });
     }
     batch.commit(&m).map(Some)
 }

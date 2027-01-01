@@ -132,6 +132,10 @@ pub struct Report {
     pub structure_changes: u64,
     /// Changed pages whose screenshot changed (step 5).
     pub visual_changes: u64,
+    /// Screenshots stored with their capture (`screenshots = true`).
+    pub screenshots_archived: u64,
+    /// Screenshots the proxy had no open capture for.
+    pub screenshots_lost: u64,
     /// The run stopped because it was asked to, not because it finished.
     pub stopped: bool,
 }
@@ -459,16 +463,41 @@ impl Crawler {
 
     /// Load a page in Chromium. A broken browser is dropped, so the next
     /// page starts a new one.
-    async fn chromium_load(&self, s: &Step<'_>, eng: &mut Engines) -> Result<Loaded, String> {
+    async fn chromium_load(
+        &self,
+        s: &Step<'_>,
+        eng: &mut Engines,
+        report: &mut Report,
+    ) -> Result<Loaded, String> {
         let o = LoadOptions {
             referer: s.it.referer.as_deref(),
             cookie: s.crawl.consent_cookie.as_deref(),
             click: s.crawl.consent_click.as_deref(),
-            screenshot: s.cmp.visual,
+            screenshot: s.cmp.visual || s.crawl.screenshots,
         };
         let b = self.browser(eng).await?;
         match b.load(s.url.as_str(), o).await {
-            Ok(l) => Ok(l),
+            Ok(l) => {
+                // The capture of the page is still open in the proxy (it
+                // waits `page_idle` after the last request): add the
+                // screenshot to it.
+                if s.crawl.screenshots
+                    && let Some(png) = &l.screenshot
+                {
+                    match self.fetcher.attach(s.url, "screenshot", png).await {
+                        Ok(204) => report.screenshots_archived += 1,
+                        Ok(st) => {
+                            tracing::warn!(url = %s.url, status = st, "screenshot not archived");
+                            report.screenshots_lost += 1;
+                        }
+                        Err(e) => {
+                            tracing::warn!(url = %s.url, error = %e, "screenshot not archived");
+                            report.screenshots_lost += 1;
+                        }
+                    }
+                }
+                Ok(l)
+            }
             Err(e) => {
                 if matches!(e, ChromiumError::Protocol(_))
                     && let Some(b) = eng.browser.take()
@@ -715,7 +744,7 @@ impl Crawler {
         eng: &mut Engines,
         report: &mut Report,
     ) -> Result<(), Error> {
-        let l = match self.chromium_load(s, eng).await {
+        let l = match self.chromium_load(s, eng, report).await {
             Ok(l) => l,
             Err(e) => {
                 // Without a browser there is nothing to retry.
@@ -780,6 +809,7 @@ impl Crawler {
             keep: if page { PAGE_KEEP } else { 0 },
             cookie: s.crawl.consent_cookie.as_deref(),
             extra: &extra,
+            attach: None,
         };
         let r = match self.fetcher.get(url, p).await {
             Ok(r) => r,
@@ -869,7 +899,7 @@ impl Crawler {
         // rendered one is the page.
         if s.crawl.engine == Engine::Auto && self.chromium.is_some() && links::needs_js(&html) {
             tokio::time::sleep(s.gap).await;
-            match self.chromium_load(s, eng).await {
+            match self.chromium_load(s, eng, report).await {
                 Ok(l) if l.status.is_some_and(|st| st < 400) => {
                     report.chromium_pages += 1;
                     self.queue
@@ -954,6 +984,7 @@ pub(crate) async fn fetch_robots(fetcher: &Fetcher, url: &Url) -> Option<Robots>
         keep: robots::MAX_LEN,
         cookie: None,
         extra: &[],
+        attach: None,
     };
     let token = fetcher.config().product_token().to_owned();
     for _ in 0..5 {

@@ -139,18 +139,32 @@ impl Handler {
 /// removed before the request goes anywhere. A wrong token is ignored.
 pub const CRAWLER_HEADER: &str = "x-ferovault-crawler";
 
-/// Remove the crawler header. Returns (from the crawler, no-record).
-fn take_crawler_header(h: &mut HeaderMap, token: &str) -> (bool, bool) {
-    let (mut crawler, mut no_record) = (false, false);
+/// Kinds of file the crawler may attach to a capture being recorded, with
+/// `<token> attach=<kind>` on a `PUT` of the page URL. Such a request
+/// never leaves the proxy.
+pub const ATTACH_KINDS: [&str; 1] = ["screenshot"];
+
+/// Largest attached file.
+const MAX_ATTACH: usize = 64 << 20;
+
+/// Remove the crawler header. Returns (from the crawler, no-record, the
+/// kind of file to attach).
+fn take_crawler_header(h: &mut HeaderMap, token: &str) -> (bool, bool, Option<&'static str>) {
+    let (mut crawler, mut no_record, mut attach) = (false, false, None);
     for v in h.get_all(CRAWLER_HEADER) {
         let mut parts = v.to_str().unwrap_or("").split_ascii_whitespace();
         if parts.next() == Some(token) {
             crawler = true;
-            no_record |= parts.any(|p| p == "no-record");
+            for p in parts {
+                no_record |= p == "no-record";
+                if let Some(k) = p.strip_prefix("attach=") {
+                    attach = ATTACH_KINDS.iter().copied().find(|a| *a == k);
+                }
+            }
         }
     }
     h.remove(CRAWLER_HEADER);
-    (crawler, no_record)
+    (crawler, no_record, attach)
 }
 
 fn now_ms() -> i64 {
@@ -377,9 +391,26 @@ impl HttpHandler for Handler {
         if req.method() == Method::CONNECT {
             return req.into();
         }
-        (self.crawler, self.no_record) =
+        let attach;
+        (self.crawler, self.no_record, attach) =
             take_crawler_header(req.headers_mut(), &self.shared.crawler_token);
         let url = absolute_url(&req).and_then(|u| canonical(&u).ok());
+        if let (Some(kind), Some(url)) = (attach, &url)
+            && req.method() == Method::PUT
+        {
+            let Some(data) = read_body(req.into_body(), MAX_ATTACH).await else {
+                return replay::plain(StatusCode::PAYLOAD_TOO_LARGE, "too large", "attach").into();
+            };
+            return if self
+                .shared
+                .recorder
+                .attach(url.as_str(), kind, data.to_vec())
+            {
+                replay::plain(StatusCode::NO_CONTENT, "", "attach").into()
+            } else {
+                replay::plain(StatusCode::CONFLICT, "no open capture", "attach").into()
+            };
+        }
         let Some(url) = url else {
             if mode.is_offline() {
                 self.shared.counters.refused.fetch_add(1, Ordering::Relaxed);

@@ -204,6 +204,11 @@ pub struct Crawl {
     /// consent dialog; the page is then loaded again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent_click: Option<String>,
+    /// Store a screenshot of each page with its capture in the archive
+    /// (needs `engine = "chromium"`; default false). Up to a few MB per
+    /// page and run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub screenshots: bool,
 }
 
 impl Default for Crawl {
@@ -221,6 +226,7 @@ impl Default for Crawl {
             private_network: false,
             consent_cookie: None,
             consent_click: None,
+            screenshots: false,
         }
     }
 }

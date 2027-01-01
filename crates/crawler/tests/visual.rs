@@ -13,10 +13,11 @@
 mod common;
 use common::*;
 
+use ferovault_compare::archive::{Options, SCREENSHOT, compare_captures};
 use ferovault_compare::visual::{Image, Rect, compare_images};
 use ferovault_crawler::{
-    Browser, ChangeRecord, ChromiumConfig, Crawler, FetchConfig, LoadOptions, Report, SHOT_WIDTH,
-    spki_pin,
+    Browser, ChangeRecord, ChromiumConfig, Crawler, FetchConfig, Fetcher, LoadOptions, Report,
+    SHOT_WIDTH, spki_pin,
 };
 use tokio::sync::watch;
 
@@ -76,6 +77,9 @@ fn route() -> Route {
     })
 }
 
+/// Width and height of a picture.
+type Size = (u32, u32);
+
 struct World {
     s: Setup,
     site: Site,
@@ -83,6 +87,10 @@ struct World {
 }
 
 async fn world(compare: &str) -> World {
+    world_with("", compare).await
+}
+
+async fn world_with(crawl: &str, compare: &str) -> World {
     let public = ca("public");
     let site = site(public.clone(), route()).await;
     let rules = rule_set(&format!(
@@ -96,6 +104,7 @@ start = ["https://localhost:{p}/shop"]
 depth = 1
 rate = "20/s"
 private_network = true
+{crawl}
 [rule.compare]
 {compare}
 "#,
@@ -139,6 +148,28 @@ impl World {
 
     fn url(&self, p: &str) -> String {
         format!("https://localhost:{}{p}", self.site.port)
+    }
+
+    /// Captures of a page, oldest first, with their screenshot sizes.
+    fn captures(&self, p: &str) -> Vec<(i64, Option<Size>)> {
+        let mut out: Vec<(i64, i64, Option<Size>)> = Vec::new();
+        for c in self.s.store.captures().unwrap() {
+            let m = self.s.store.manifest(c.id).unwrap();
+            if m.page_url != self.url(p) {
+                continue;
+            }
+            let shot = m
+                .attachments
+                .iter()
+                .find(|a| a.kind == SCREENSHOT)
+                .map(|a| {
+                    let i = Image::from_png(&self.s.store.get(&a.hash).unwrap()).unwrap();
+                    (i.width, i.height)
+                });
+            out.push((c.captured_at, c.id, shot));
+        }
+        out.sort();
+        out.into_iter().map(|(_, id, s)| (id, s)).collect()
     }
 }
 
@@ -241,5 +272,94 @@ async fn control_without_visual_and_structure() {
     assert_eq!(
         (&ch[0].visual, &ch[0].structure, &ch[0].highlight),
         (&None, &None, &None)
+    ); // Screenshots are not archived unless asked.
+    assert_eq!(r.screenshots_archived, 0);
+    let shop = w.captures("/shop");
+    assert_eq!(shop.len(), 2);
+    assert!(shop.iter().all(|(_, s)| s.is_none()), "{shop:?}");
+}
+
+/// `screenshots = true`: each capture gets its screenshot, so any two
+/// captures can be compared visually later, from the archive alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn screenshots_go_into_the_archive_when_asked() {
+    let Some(chrome) = chrome() else { return };
+    let w = world_with("screenshots = true", "").await;
+    let c = w.crawler(chrome);
+    let (r1, _) = w.run(&c).await;
+    let (r2, _) = w.run(&c).await;
+    assert_eq!(
+        (r1.screenshots_archived, r1.screenshots_lost),
+        (2, 0),
+        "{r1:?}"
     );
+    assert_eq!(
+        (r2.screenshots_archived, r2.screenshots_lost),
+        (2, 0),
+        "{r2:?}"
+    );
+    let shop = w.captures("/shop");
+    assert_eq!(shop.len(), 2);
+    assert!(
+        shop.iter().all(|(_, s)| *s == Some((SHOT_WIDTH, 800))),
+        "{shop:?}"
+    );
+    let d = compare_captures(&w.s.store, shop[0].0, shop[1].0, &Options::default()).unwrap();
+    let v = d.visual.expect("both have screenshots");
+    assert_eq!(v.boxes.len(), 1, "{v}");
+    assert!(
+        Rect {
+            x: 96,
+            y: 296,
+            w: 208,
+            h: 48
+        }
+        .contains(&v.boxes[0]),
+        "{v}"
+    );
+}
+
+/// Only the crawler can attach: the same PUT with a wrong token is an
+/// ordinary request, sent to the site, and nothing is attached.
+#[tokio::test(flavor = "multi_thread")]
+async fn attaching_needs_the_crawler_token() {
+    let w = world("").await;
+    let png = Image::filled(8, 8, [0, 0, 0, 255]).to_png();
+    let fetcher = |token: &str| {
+        Fetcher::new(FetchConfig::new(
+            w.s.proxy.addr(),
+            w.s.interception.cert().der().clone(),
+            token,
+        ))
+        .unwrap()
+    };
+    let right = fetcher(w.s.proxy.crawler_token());
+    let wrong = fetcher("not-the-token");
+    let url = url::Url::parse(&w.url("/manual")).unwrap();
+    // No capture of the page is open yet.
+    assert_eq!(right.attach(&url, "screenshot", &png).await.unwrap(), 409);
+    // Open one (an ordinary page load), then attach.
+    let p = ferovault_crawler::Purpose {
+        dest: "document",
+        referer: None,
+        record: true,
+        keep: 1 << 20,
+        cookie: None,
+        extra: &[],
+        attach: None,
+    };
+    assert_eq!(right.get(&url, p).await.unwrap().status, 200);
+    // The test site answers every method with the page.
+    let wrong_status = wrong.attach(&url, "screenshot", &png).await.unwrap();
+    assert_eq!(wrong_status, 200, "a wrong token goes to the site");
+    let kind_status = right.attach(&url, "other-kind", &png).await.unwrap();
+    assert_eq!(kind_status, 200, "an unknown kind goes to the site");
+    assert_eq!(right.attach(&url, "screenshot", &png).await.unwrap(), 204);
+    w.s.proxy.flush(Duration::from_secs(5)).await;
+    let shots: Vec<_> = w
+        .captures("/manual")
+        .into_iter()
+        .filter_map(|(_, s)| s)
+        .collect();
+    assert_eq!(shots, vec![(8, 8)], "only the crawler's attach is kept");
 }

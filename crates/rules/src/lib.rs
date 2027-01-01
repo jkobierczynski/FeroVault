@@ -324,6 +324,12 @@ impl RuleSet {
                 {
                     p.add(format!("{at}: crawl.consent_click"), format!("{s:?}: {e}"));
                 }
+                if cr.screenshots && cr.engine != Engine::Chromium {
+                    p.add(
+                        format!("{at}: crawl.screenshots"),
+                        "screenshots need engine = \"chromium\"",
+                    );
+                }
             }
             if let Some(cmp) = &r.compare {
                 for (j, s) in cmp.ignore.iter().enumerate() {
