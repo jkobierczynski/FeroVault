@@ -198,9 +198,10 @@ impl From<Percent> for String {
     }
 }
 
-/// A cron schedule: five fields (minute, hour, day of month, month, day of
-/// week) or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. Checked
-/// here; run by the scheduler (step 2d).
+/// When a rule runs: a cron schedule (five fields: minute, hour, day of
+/// month, month, day of week), `@hourly`, `@daily`, `@weekly`, `@monthly`,
+/// `@yearly`, or `adaptive` (between `interval_min` and `interval_max`).
+/// Run by the scheduler in the crawler crate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Schedule(pub String);
@@ -210,6 +211,9 @@ impl FromStr for Schedule {
 
     fn from_str(s: &str) -> Result<Self, String> {
         let t = s.trim();
+        if t == "adaptive" {
+            return Ok(Schedule(t.into()));
+        }
         if t.starts_with('@') {
             return match t {
                 "@hourly" | "@daily" | "@weekly" | "@monthly" | "@yearly" | "@annually" => {
@@ -285,6 +289,13 @@ fn check_cron_field(f: &str, lo: u32, hi: u32, names: &[&str], first: u32) -> Re
     Ok(())
 }
 
+impl Schedule {
+    /// Whether this is the adaptive schedule.
+    pub fn is_adaptive(&self) -> bool {
+        self.0 == "adaptive"
+    }
+}
+
 impl TryFrom<String> for Schedule {
     type Error = String;
     fn try_from(s: String) -> Result<Self, String> {
@@ -338,6 +349,7 @@ mod tests {
             "0 0 1 jan,jul *",
             "@daily",
             "5 4 * * 7",
+            "adaptive",
         ] {
             assert!(ok.parse::<Schedule>().is_ok(), "{ok}");
         }

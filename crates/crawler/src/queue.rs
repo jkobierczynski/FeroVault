@@ -118,6 +118,12 @@ CREATE TABLE IF NOT EXISTS item (
     UNIQUE (job, key)
 );
 CREATE INDEX IF NOT EXISTS item_pending ON item (job, state, depth, kind, id);
+CREATE TABLE IF NOT EXISTS page_hash (
+    rule TEXT NOT NULL,
+    key TEXT NOT NULL,
+    hash BLOB NOT NULL,
+    PRIMARY KEY (rule, key)
+);
 CREATE TABLE IF NOT EXISTS host (
     job INTEGER NOT NULL,
     host TEXT NOT NULL,
@@ -310,6 +316,28 @@ impl Queue {
             params![job.0, host, not_before_ms, backoff],
         )?;
         Ok(())
+    }
+
+    /// Record a page's body hash for a rule. True if it is new or differs
+    /// from the last run's.
+    pub fn page_changed(&self, rule: &str, key: &str, hash: &[u8]) -> Result<bool> {
+        let db = self.db();
+        let old: Option<Vec<u8>> = db
+            .query_row(
+                "SELECT hash FROM page_hash WHERE rule = ?1 AND key = ?2",
+                params![rule, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if old.as_deref() == Some(hash) {
+            return Ok(false);
+        }
+        db.execute(
+            "INSERT INTO page_hash (rule, key, hash) VALUES (?1, ?2, ?3)
+             ON CONFLICT (rule, key) DO UPDATE SET hash = ?3",
+            params![rule, key, hash],
+        )?;
+        Ok(true)
     }
 
     /// Counts for a job.

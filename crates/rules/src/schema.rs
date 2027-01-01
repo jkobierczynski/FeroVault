@@ -183,6 +183,12 @@ pub struct Crawl {
     /// When to run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Schedule>,
+    /// Shortest time between runs of an adaptive schedule (default 1h).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_min: Option<Span>,
+    /// Longest time between runs of an adaptive schedule (default 7d).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_max: Option<Span>,
     /// Obey robots.txt (default true).
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub robots: bool,
@@ -209,6 +215,8 @@ impl Default for Crawl {
             max_pages: None,
             rate: None,
             schedule: None,
+            interval_min: None,
+            interval_max: None,
             robots: true,
             private_network: false,
             consent_cookie: None,
@@ -219,6 +227,12 @@ impl Default for Crawl {
 
 /// Link depth when a crawl sets none.
 pub const DEFAULT_DEPTH: u32 = 2;
+
+/// Shortest interval of an adaptive schedule when none is set.
+pub const DEFAULT_INTERVAL_MIN: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Longest interval of an adaptive schedule when none is set.
+pub const DEFAULT_INTERVAL_MAX: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
 
 /// Pages per run when a crawl sets none.
 pub const DEFAULT_MAX_PAGES: u64 = 1000;
