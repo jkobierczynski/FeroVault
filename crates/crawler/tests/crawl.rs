@@ -233,6 +233,7 @@ private_network = true"#,
             failed: 0,
             robots_skipped: 1,
             private_refused: 0,
+            chromium_pages: 0,
             stopped: false,
         }
     );

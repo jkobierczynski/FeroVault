@@ -286,6 +286,28 @@ impl RuleSet {
                 if cr.max_pages == Some(0) {
                     p.add(format!("{at}: crawl.max_pages"), "must be above zero");
                 }
+                if let Some(c) = &cr.consent_cookie {
+                    let ok = c.split_once('=').is_some_and(|(n, v)| {
+                        let n = n.trim();
+                        !n.is_empty()
+                            && n.chars().all(|ch| {
+                                ch.is_ascii_graphic() && !"()<>@,;:\\\"/[]?={}".contains(ch)
+                            })
+                            && !v.contains(';')
+                            && !v.chars().any(|ch| ch.is_control())
+                    });
+                    if !ok {
+                        p.add(
+                            format!("{at}: crawl.consent_cookie"),
+                            format!("{c:?} is not one cookie such as \"consent=yes\""),
+                        );
+                    }
+                }
+                if let Some(s) = &cr.consent_click
+                    && let Err(e) = Selector::parse(s)
+                {
+                    p.add(format!("{at}: crawl.consent_click"), format!("{s:?}: {e}"));
+                }
             }
             if let Some(cmp) = &r.compare {
                 for (j, s) in cmp.ignore.iter().enumerate() {

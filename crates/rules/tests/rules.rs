@@ -97,6 +97,8 @@ selector = "div[["
 keep = "last"
 [rule.crawl]
 start = ["https://elsewhere.example/"]
+consent_cookie = "no equals sign"
+consent_click = "button[["
 
 [[rule]]
 name = "a"
@@ -119,6 +121,8 @@ thinning = [{ one_per = "1d" }, { within = "7d" }]
         "rule \"a\"",
         "rule \"a\": include",
         "rule \"a\": crawl.start[0]",
+        "rule \"a\": crawl.consent_cookie",
+        "rule \"a\": crawl.consent_click",
         "rule \"a\": retain.thinning[0]",
         "rule \"a\": retain.thinning[1]",
     ] {

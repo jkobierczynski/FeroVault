@@ -190,6 +190,14 @@ pub struct Crawl {
     /// false).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_network: bool,
+    /// A cookie (`name=value`) sent to the site's pages, so that its consent
+    /// dialog is not shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_cookie: Option<String>,
+    /// A CSS selector clicked after a page loads in Chromium to dismiss the
+    /// consent dialog; the page is then loaded again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_click: Option<String>,
 }
 
 impl Default for Crawl {
@@ -203,6 +211,8 @@ impl Default for Crawl {
             schedule: None,
             robots: true,
             private_network: false,
+            consent_cookie: None,
+            consent_click: None,
         }
     }
 }

@@ -389,6 +389,7 @@ pub struct Setup {
     pub proxy: RunningProxy,
     pub store: Store,
     pub interception: Arc<Authority>,
+    pub leaves: Arc<LeafCache>,
     pub _dir: tempfile::TempDir,
 }
 
@@ -406,13 +407,14 @@ pub async fn setup(public: &Authority, edit: impl FnOnce(&mut ProxyConfig)) -> S
     };
     edit(&mut cfg);
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = RunningProxy::start(cfg, leaves, store.clone(), l)
+    let proxy = RunningProxy::start(cfg, leaves.clone(), store.clone(), l)
         .await
         .unwrap();
     Setup {
         proxy,
         store,
         interception,
+        leaves,
         _dir: dir,
     }
 }

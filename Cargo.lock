@@ -670,25 +670,30 @@ version = "0.0.0"
 name = "ferovault-crawler"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "ferovault-ca",
  "ferovault-proxy",
  "ferovault-rules",
  "ferovault-store",
  "ferovault-urlnorm",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
  "rusqlite",
  "rustls",
  "scraper",
+ "serde_json",
  "tempfile",
  "thiserror",
  "time",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tracing",
  "url",
+ "x509-parser",
 ]
 
 [[package]]
