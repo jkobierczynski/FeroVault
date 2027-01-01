@@ -19,6 +19,7 @@ zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 proptest = "1.12"
+rusqlite = "0.44"
 tempfile = "3"
 
 [lints]
