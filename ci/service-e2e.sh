@@ -36,6 +36,7 @@ uflag=""
 [ "$scope" = user ] && uflag=--user
 
 log=$(mktemp)
+server_log=/dev/null
 fail() {
   local msg="$1"
   {
@@ -79,7 +80,8 @@ case "$kind/$scope" in
     ;;
   windows/system)
     exe=$(pwd)/$src
-    pd=$(cygpath -u "$PROGRAMDATA")
+    # Git Bash keeps Windows' spelling of the name.
+    pd=$(cygpath -u "${PROGRAMDATA:-${ProgramData:-C:\\ProgramData}}")
     config="$pd/FeroVault/ferovault.toml"
     data="$pd/FeroVault/data"
     server_log="$data/server.log"
