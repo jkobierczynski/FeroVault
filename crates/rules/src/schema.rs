@@ -107,7 +107,7 @@ pub struct RuleSpec {
     /// How to crawl (used by the crawler, step 2b).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crawl: Option<Crawl>,
-    /// How to compare captures (used by step 2e).
+    /// How to compare captures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare: Option<Compare>,
     /// How long to keep captures (enforced by step 2h).
@@ -260,6 +260,10 @@ pub struct Compare {
     /// Alert when at least this much changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert_at: Option<Percent>,
+    /// Ask the server first whether a page changed (ETag or Last-Modified),
+    /// so that an unchanged page is not downloaded (default true).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub conditional: bool,
 }
 
 /// Retention settings.

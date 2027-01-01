@@ -238,6 +238,7 @@ private_network = true"#,
             changed: 7,
             unchanged: 0,
             stopped: false,
+            ..Report::default()
         }
     );
     assert!(c.progress(job).unwrap().finished);

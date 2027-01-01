@@ -1,0 +1,5 @@
+changed 25.0% (4 of 16 words)
+@ #stock
+- Sold out
++ In stock
+regions: #stock

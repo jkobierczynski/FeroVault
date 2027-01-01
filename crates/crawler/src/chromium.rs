@@ -214,6 +214,9 @@ pub struct Loaded {
     pub requests: usize,
     /// The consent selector was found and clicked.
     pub consent_clicked: bool,
+    /// The rendered page (`document.documentElement.outerHTML`), for
+    /// comparison; at most 8 MiB.
+    pub html: Option<String>,
 }
 
 /// What a page load should do.
@@ -596,7 +599,16 @@ impl Browser {
                     .collect()
             })
             .unwrap_or_default();
+        let html = self
+            .eval(
+                s,
+                "(() => { const h = document.documentElement.outerHTML; return h.length > 8388608 ? h.slice(0, 8388608) : h; })()",
+            )
+            .await?
+            .as_str()
+            .map(str::to_owned);
         Ok(Loaded {
+            html,
             status: net.status,
             retry_after: net.retry_after,
             links,

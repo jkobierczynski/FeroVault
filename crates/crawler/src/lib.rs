@@ -60,6 +60,10 @@ pub use queue::{JobId, Kind, Progress};
 pub use robots::Robots;
 pub use sampler::HttpSampler;
 
+use ferovault_compare::{
+    Change, Noise, Step as CompareStep, Text, Verdict, compare_text, conditional_headers,
+};
+pub use queue::{ChangeRecord, PageState};
 use queue::{Item, Next, Queue};
 
 /// Tries per URL before it is given up.
@@ -105,11 +109,21 @@ pub struct Report {
     pub private_refused: u64,
     /// Pages loaded in Chromium (also counted in `pages`).
     pub chromium_pages: u64,
-    /// Pages whose body is new or differs from the last run of the rule.
+    /// Pages new since the last run of the rule, or changed (by the
+    /// comparison steps of DESIGN.md).
     pub changed: u64,
-    /// Pages whose body is the same as last run. Pages loaded in Chromium
-    /// only are in neither count.
+    /// Pages found unchanged by comparison (the sum of the three below).
     pub unchanged: u64,
+    /// ... because the server answered 304.
+    pub unchanged_conditional: u64,
+    /// ... because the body hash is the same.
+    pub unchanged_hash: u64,
+    /// ... because the readable text is the same.
+    pub unchanged_text: u64,
+    /// Changed pages at or above the rule's `alert_at`.
+    pub significant: u64,
+    /// Regions that changed in several checks in a row: (page, region).
+    pub suggestions: Vec<(String, String)>,
     /// The run stopped because it was asked to, not because it finished.
     pub stopped: bool,
 }
@@ -288,6 +302,24 @@ impl Crawler {
             .rate
             .map(|r| r.per / r.count.max(1))
             .unwrap_or(Duration::from_secs(1));
+        let spec_cmp = self.rules.rule(rule).compare.clone();
+        let cmp = CompareOpts {
+            // Checked when the rules were loaded.
+            ignore: spec_cmp
+                .as_ref()
+                .map(|c| {
+                    c.ignore
+                        .iter()
+                        .filter_map(|s| scraper::Selector::parse(s).ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            alert: spec_cmp
+                .as_ref()
+                .and_then(|c| c.alert_at)
+                .map(|p| p.0 / 100.0),
+            conditional: spec_cmp.as_ref().is_none_or(|c| c.conditional),
+        };
         let mut origins: HashMap<String, Origin> = HashMap::new();
         let mut report = Report::default();
         // The browser lives for this run and is closed at its end.
@@ -382,6 +414,7 @@ impl Crawler {
                 gap,
                 limits,
                 crawl: &crawl,
+                cmp: &cmp,
             };
             self.fetch_item(&step, &mut engines, &mut report).await?;
         }
@@ -488,31 +521,133 @@ impl Crawler {
         Ok(())
     }
 
-    /// Compare a page's body with the last run's (a hash per rule and URL),
-    /// for the scheduler's adaptive intervals.
-    fn note_change(
+    /// Step 2 and 3 of the comparison for a page just fetched, then keep
+    /// what was seen for the next run. `html` is the page's HTML (the
+    /// rendered DOM for Chromium), if it is a page with text.
+    #[allow(clippy::too_many_arguments)]
+    fn observe(
         &self,
         s: &Step<'_>,
-        body: Option<&[u8]>,
+        old: Option<PageState>,
+        body: &[u8],
+        html: Option<&str>,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        links: &[String],
         report: &mut Report,
     ) -> Result<(), Error> {
-        let Some(body) = body else {
+        let Some(k) = self.page_key(&s.it.url) else {
             return Ok(());
         };
-        let Ok(u) = canonical(&s.it.url) else {
-            return Ok(());
+        let rule = &self.rules.rule(s.rule).name;
+        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body)
+            .as_ref()
+            .to_vec();
+        let text = html.map(|h| Text::from_html(h, &s.cmp.ignore));
+        let verdict = old.as_ref().map(|o| {
+            if o.hash == hash {
+                return Verdict::Unchanged(CompareStep::Hash);
+            }
+            match (
+                &text,
+                o.text.as_deref().and_then(|j| Text::from_json(j).ok()),
+            ) {
+                (Some(new), Some(prev)) => compare_text(&prev, new, s.cmp.alert),
+                // Not text: a different hash is a change.
+                _ => Verdict::Changed(Change {
+                    ratio: 1.0,
+                    words: 0,
+                    total: 0,
+                    hunks: Vec::new(),
+                    regions: Default::default(),
+                    significant: s.cmp.alert.is_some(),
+                }),
+            }
+        });
+        let mut noise = old
+            .as_ref()
+            .and_then(|o| o.noise.as_deref())
+            .map(Noise::from_json)
+            .unwrap_or_default();
+        self.note_verdict(s, rule, verdict.as_ref(), &mut noise, report)?;
+        self.queue.set_page_state(
+            rule,
+            &k,
+            &PageState {
+                hash,
+                etag: etag.map(str::to_owned),
+                last_modified: last_modified.map(str::to_owned),
+                text: text.map(|t| t.to_json()),
+                links: links.to_vec(),
+                noise: Some(noise.to_json()),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Count a verdict, record a change, update the noise streaks and keep
+    /// new suggestions. `None` is a page seen for the first time.
+    fn note_verdict(
+        &self,
+        s: &Step<'_>,
+        rule: &str,
+        verdict: Option<&Verdict>,
+        noise: &mut Noise,
+        report: &mut Report,
+    ) -> Result<(), Error> {
+        let regions = match verdict {
+            None => {
+                report.changed += 1;
+                return Ok(());
+            }
+            Some(Verdict::Unchanged(step)) => {
+                report.unchanged += 1;
+                match step {
+                    CompareStep::Conditional => report.unchanged_conditional += 1,
+                    CompareStep::Hash => report.unchanged_hash += 1,
+                    CompareStep::Text => report.unchanged_text += 1,
+                }
+                Default::default()
+            }
+            Some(v @ Verdict::Changed(c)) => {
+                report.changed += 1;
+                if c.significant {
+                    report.significant += 1;
+                }
+                self.queue.add_change(
+                    s.job,
+                    rule,
+                    &ChangeRecord {
+                        url: s.it.url.clone(),
+                        at_ms: now_ms(),
+                        ratio: c.ratio,
+                        significant: c.significant,
+                        diff: v.to_string(),
+                    },
+                )?;
+                c.regions.clone()
+            }
         };
-        let (k, _) = key(&u, &self.params);
-        let h = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body);
-        if self
-            .queue
-            .page_changed(&self.rules.rule(s.rule).name, &k, h.as_ref())?
-        {
-            report.changed += 1;
-        } else {
-            report.unchanged += 1;
+        for region in noise.record(&regions) {
+            self.queue
+                .add_suggestion(rule, &s.it.url, &region, now_ms())?;
+            report.suggestions.push((s.it.url.clone(), region));
         }
         Ok(())
+    }
+
+    fn page_key(&self, url: &str) -> Option<String> {
+        canonical(url).ok().map(|u| key(&u, &self.params).0)
+    }
+
+    /// Changes found in a job.
+    pub fn changes(&self, job: JobId) -> Result<Vec<ChangeRecord>, Error> {
+        Ok(self.queue.changes(job)?)
+    }
+
+    /// Regions suggested for ignoring in a rule: (page, region).
+    pub fn suggestions(&self, rule: &str) -> Result<Vec<(String, String)>, Error> {
+        Ok(self.queue.suggestions(rule)?)
     }
 
     /// Queue the links of a page one level deeper.
@@ -563,6 +698,21 @@ impl Crawler {
             "done",
             Some(&format!("status {}, Chromium", l.status.unwrap_or(0))),
         )?;
+        let old = match self.page_key(&s.it.url) {
+            Some(k) => self.queue.page_state(&self.rules.rule(s.rule).name, &k)?,
+            None => None,
+        };
+        let dom = l.html.as_deref().unwrap_or("");
+        self.observe(
+            s,
+            old,
+            dom.as_bytes(),
+            Some(dom),
+            None,
+            None,
+            &l.links,
+            report,
+        )?;
         self.follow(s, &l.links)
     }
 
@@ -577,6 +727,16 @@ impl Crawler {
         if page && s.crawl.engine == Engine::Chromium {
             return self.chromium_page(s, eng, report).await;
         }
+        let rule_name = &self.rules.rule(s.rule).name;
+        let old = match (page, self.page_key(&it.url)) {
+            (true, Some(k)) => self.queue.page_state(rule_name, &k)?,
+            _ => None,
+        };
+        // Step 1: ask whether the page changed since the last run.
+        let extra = match (&old, s.cmp.conditional) {
+            (Some(o), true) => conditional_headers(o.etag.as_deref(), o.last_modified.as_deref()),
+            _ => Vec::new(),
+        };
         let p = Purpose {
             dest: if page {
                 "document"
@@ -587,6 +747,7 @@ impl Crawler {
             record: true,
             keep: if page { PAGE_KEEP } else { 0 },
             cookie: s.crawl.consent_cookie.as_deref(),
+            extra: &extra,
         };
         let r = match self.fetcher.get(url, p).await {
             Ok(r) => r,
@@ -606,6 +767,30 @@ impl Crawler {
             report.requisites += 1;
         }
         let mut note = format!("status {}", r.status);
+        // Not modified: nothing downloaded; its links are followed as
+        // they were last time.
+        if r.status == 304
+            && !extra.is_empty()
+            && let Some(o) = old
+        {
+            self.queue.set(it.id, "done", Some(&note))?;
+            let mut noise = o.noise.as_deref().map(Noise::from_json).unwrap_or_default();
+            self.note_verdict(
+                s,
+                rule_name,
+                Some(&Verdict::Unchanged(CompareStep::Conditional)),
+                &mut noise,
+                report,
+            )?;
+            if let Some(k) = self.page_key(&it.url) {
+                let kept = PageState {
+                    noise: Some(noise.to_json()),
+                    ..o.clone()
+                };
+                self.queue.set_page_state(rule_name, &k, &kept)?;
+            }
+            return self.follow(s, &o.links);
+        }
         // Redirects: the target takes the item's place.
         if (300..400).contains(&r.status) {
             self.queue.set(it.id, "done", Some(&note))?;
@@ -623,14 +808,15 @@ impl Crawler {
         let is_html = r
             .header("content-type")
             .is_some_and(|c| c.to_ascii_lowercase().contains("html"));
+        let (etag, lm) = (r.header("etag"), r.header("last-modified"));
         if !page || !is_html || r.status >= 400 {
             if page && r.status < 300 {
-                self.note_change(s, r.body.as_deref(), report)?;
+                let body = r.body.as_deref().unwrap_or(&[]);
+                self.observe(s, old, body, None, etag, lm, &[], report)?;
             }
             self.queue.set(it.id, "done", Some(&note))?;
             return Ok(());
         }
-        self.note_change(s, r.body.as_deref(), report)?;
         let html = String::from_utf8_lossy(r.body.as_deref().unwrap_or(&[])).into_owned();
         // Automatic engine: a page with little text but scripts is loaded
         // again in Chromium. Both loads land in the same capture, and the
@@ -644,6 +830,18 @@ impl Crawler {
                         .hold_host(s.job, &it.host, now_ms() + ms(s.gap), 0)?;
                     self.queue
                         .set(it.id, "done", Some(&format!("{note}, Chromium")))?;
+                    // Compare what the browser showed, not the empty shell.
+                    let dom = l.html.as_deref().unwrap_or("");
+                    self.observe(
+                        s,
+                        old,
+                        dom.as_bytes(),
+                        Some(dom),
+                        None,
+                        None,
+                        &l.links,
+                        report,
+                    )?;
                     return self.follow(s, &l.links);
                 }
                 Ok(l) => note.push_str(&format!(", Chromium status {:?}", l.status)),
@@ -652,6 +850,16 @@ impl Crawler {
         }
         self.queue.set(it.id, "done", Some(&note))?;
         let (found, _) = links::find(&html, url);
+        self.observe(
+            s,
+            old,
+            html.as_bytes(),
+            Some(&html),
+            etag,
+            lm,
+            &found.links,
+            report,
+        )?;
         for (u, dest) in &found.requisites {
             let next = Queued {
                 kind: Kind::Requisite,
@@ -708,6 +916,7 @@ pub(crate) async fn fetch_robots(fetcher: &Fetcher, url: &Url) -> Option<Robots>
         record: false,
         keep: robots::MAX_LEN,
         cookie: None,
+        extra: &[],
     };
     let token = fetcher.config().product_token().to_owned();
     for _ in 0..5 {
@@ -744,6 +953,14 @@ struct Step<'a> {
     gap: Duration,
     limits: Limits,
     crawl: &'a schema::Crawl,
+    cmp: &'a CompareOpts,
+}
+
+/// A rule's comparison settings, ready to use.
+struct CompareOpts {
+    ignore: Vec<scraper::Selector>,
+    alert: Option<f64>,
+    conditional: bool,
 }
 
 /// The Chromium browser of a run, or why it is not there.

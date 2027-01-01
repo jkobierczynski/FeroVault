@@ -75,6 +75,8 @@ pub struct Purpose<'a> {
     pub keep: usize,
     /// A `name=value` cookie to send (the rule's consent cookie).
     pub cookie: Option<&'a str>,
+    /// More headers (the comparison's conditional request headers).
+    pub extra: &'a [(&'static str, String)],
 }
 
 /// A response.
@@ -251,6 +253,11 @@ impl Fetcher {
             && let Ok(v) = HeaderValue::from_str(r)
         {
             b = b.header("referer", v);
+        }
+        for (k, v) in p.extra {
+            if let Ok(v) = HeaderValue::from_str(v) {
+                b = b.header(*k, v);
+            }
         }
         if let Some(c) = p.cookie
             && let Ok(v) = HeaderValue::from_str(c.trim())
