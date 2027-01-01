@@ -159,6 +159,18 @@ The crawler has two engines behind one queue:
 
 Rules choose the engine. In automatic mode the HTTP engine runs first, and a page with little text but many scripts is retried in Chromium. The crawler obeys robots.txt by default, limits requests per host, backs off on 429 and 503, and resumes after a restart.
 
+How the HTTP engine crawls a rule:
+
+- It starts at `crawl.start` (or the rule's include patterns that are plain URLs) and follows links the same rule archives, breadth first, up to `depth` (default 2). It stops adding pages at `max_pages` (default 1000).
+- For each page it also fetches the style sheets, scripts, icons and images the page names, if any rule archives them. For an image with `srcset` it takes `src` and the largest candidate. It sends them with the page as `Referer` and the right `Sec-Fetch-Dest`, so the proxy stores them in the page's capture. Files that style sheets load (`url(...)`) come with the Chromium engine.
+- It honours `<meta name="robots" content="nofollow">` and `rel="nofollow"` links.
+- robots.txt follows RFC 9309, for the product token `FeroVault`, including `crawl-delay` (capped at 60 seconds). A robots.txt that answers 4xx allows everything. One that cannot be read (5xx, 429, no connection) is asked again with back-off; after five failures the host is not crawled. `robots = false` in `[rule.crawl]` turns this off.
+- It sends one request at a time, and to each host no more often than `rate` allows (default `1/s`).
+- On 429 or 503 the host waits for `Retry-After` (at most an hour), or 1, 2, 4 ... up to 512 seconds. The URL is tried at most five times.
+- The queue is a SQLite file. A job stopped or killed mid-way continues where it was; only the request in flight at the time is repeated.
+
+The crawler proves it is the crawler with a token the proxy makes at every start, in an `X-FeroVault-Crawler` header that the proxy removes. With the token the proxy does not record the crawler's 429 and 503 answers, because the crawler asks again. It also skips recording requests marked `no-record`: robots.txt, and the sample pages of a dry run. A wrong token changes nothing. For https the crawler trusts only the interception CA, so a host the proxy does not intercept fails instead of being fetched around the archive.
+
 The Chromium engine records at a device pixel ratio of 2, so that the larger image variants are stored as well. Every crawl is a first visit, so each site can store a consent cookie or a step that dismisses its consent dialog. Without one, the archived pages show that dialog.
 
 The proxy engine can build on [hudsucker](https://docs.rs/crate/hudsucker/latest), a Rust interception proxy with HTTP/2 and WebSocket support, licensed MIT or Apache-2.0. In version 0.25, a connection that is neither HTTP nor TLS after `CONNECT` is tunnelled to the real host without asking the handler. The same happens for hosts the proxy does not intercept. That breaks the offline guarantee, so FeroVault carries a patch (`vendor/hudsucker`) until the upstream project has a hook: `should_tunnel` is asked before any tunnel is opened and can refuse it. The patch also adds a `websocket-tls` feature: without it, hudsucker 0.25 ignores the TLS settings it is given for WebSocket connections to the site, unless its `rustls-client` feature (with its own root list) is on.
@@ -213,9 +225,9 @@ quota = "10GB"
 
 **Precedence.** The global never-archive list always wins. After that the rules are asked from the top, and the first rule whose include matches decides. If that rule's exclude also matches, the URL is not archived and lower rules are not asked: an exclude beats an include.
 
-**Dry run.** Every rule can be tested before it is saved. The result lists matching URLs already seen, the rule that decided each one, and an estimated size based on a small sample crawl. The sample starts at the rule's `crawl.start` URLs, follows links the rule would archive up to its depth, and multiplies the bytes kept per page by `max_pages`. `ferovault rules dry-run` runs it against a store.
+**Dry run.** Every rule can be tested before it is saved. The result lists matching URLs already seen, the rule that decided each one, and an estimated size based on a small sample crawl. The sample starts at the rule's `crawl.start` URLs, follows links the rule would archive up to its depth, and multiplies the bytes kept per page by `max_pages`. `ferovault rules dry-run` runs it against a store. The sample pages are fetched through the proxy, marked so that they are not archived, with robots.txt and the rate obeyed; the command line gets the sample once it can reach a running server.
 
-**Rule file.** Besides `[[rule]]`, a file has `never_archive`, a server `quota`, and `[[collection]]` entries with their own `quota` and `retain`. Unknown keys are refused, so a typo is an error, and all problems are listed at once. Sizes use KB, MB and GB (powers of 1000) or KiB, MiB and GiB (powers of 1024). Retention is `keep = "all"`, `"changed-only"`, `"last"` (with `last = N`) or `"thinning"` (with steps, or the default above). The `crawl`, `compare` and `retain` settings are checked when the file is loaded and used by their own steps.
+**Rule file.** Besides `[[rule]]`, a file has `never_archive`, a server `quota`, and `[[collection]]` entries with their own `quota` and `retain`. Unknown keys are refused, so a typo is an error, and all problems are listed at once. Sizes use KB, MB and GB (powers of 1000) or KiB, MiB and GiB (powers of 1024). Retention is `keep = "all"`, `"changed-only"`, `"last"` (with `last = N`) or `"thinning"` (with steps, or the default above). `[rule.crawl]` also has `robots` (default true) and `private_network` (default false). The `crawl`, `compare` and `retain` settings are checked when the file is loaded and used by their own steps.
 
 ## Comparison
 
@@ -356,7 +368,7 @@ For a server on the public internet, reach both ports through WireGuard or anoth
 - Pages captured while logged in are marked private and left out of exports and sharing unless you include them.
 - Blobs and index can be encrypted at rest, with the key kept outside the data folder.
 - Archived pages are untrusted. Previews in the console are images or plain text, never live HTML.
-- The crawler refuses private network addresses unless a rule allows them, so a hostile page cannot use it to reach your internal systems.
+- The crawler refuses private network addresses unless a rule allows them (`private_network = true` in `[rule.crawl]`), so a hostile page cannot use it to reach your internal systems. This covers loopback, RFC 1918, shared, link-local, unique-local and multicast addresses, and host names that resolve to them. The proxy resolves the name again when it connects, so a host that changes its DNS answer in between is not caught yet; the proxy will check crawler requests itself later.
 
 ## Additional features
 

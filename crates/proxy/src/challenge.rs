@@ -80,6 +80,12 @@ pub fn decode_all(content_encoding: Option<&str>, body: &[u8], limit: usize) -> 
     }
 }
 
+/// Up to `cap` decoded bytes of a body that may be cut off, or None if it
+/// cannot be decoded at all.
+pub fn decode_prefix(content_encoding: Option<&str>, body: &[u8], cap: usize) -> Option<Vec<u8>> {
+    decode_up_to(content_encoding, body, cap).map(|(d, _)| d)
+}
+
 /// Up to `cap` decoded bytes, and whether decoding ended without error.
 fn decode_up_to(
     content_encoding: Option<&str>,

@@ -85,7 +85,7 @@ The spike is meant to be thrown away. Its value is in the findings: which
 matching rules are really needed, how HTTP/2 and WebSockets behave, and
 which sites cannot work.
 
-Status: phase 0, 1a to 1d, 1e0, 1e, 1f, 2a, 2b0 and 2b0b are done. Certificate trust on
+Status: phase 0, 1a to 1d, 1e0, 1e, 1f, 2a, 2b0, 2b0b and 2b are done. Certificate trust on
 macOS is not verified: CI cannot approve the trust dialog and no Mac is
 available for the manual check (docs/ca-macos-check.md). The spike's results are in
 [spike-0b-findings.md](spike-0b-findings.md). The changes they caused are

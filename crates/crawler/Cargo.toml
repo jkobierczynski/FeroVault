@@ -9,5 +9,31 @@ authors.workspace = true
 repository.workspace = true
 publish = false
 
+[dependencies]
+bytes = "1"
+ferovault-proxy = { path = "../proxy" }
+ferovault-rules = { path = "../rules" }
+ferovault-urlnorm = { path = "../urlnorm" }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+scraper = "0.29"
+thiserror = "2"
+time = { version = "0.3", features = ["macros", "parsing"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tracing = "0.1"
+url = "2.5"
+
+[dev-dependencies]
+# For the proxy's shared test helpers (tests/common).
+ferovault-ca = { path = "../ca" }
+ferovault-store = { path = "../store" }
+tempfile = "3"
+time = "0.3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
 [lints]
 workspace = true
