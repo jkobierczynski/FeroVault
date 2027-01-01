@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jurgen Kobierczynski
+
+//! The server program with a config in a temporary folder: the admin API's
+//! checks, proxy stop and start while the API stays up, the mode, paged
+//! capture lists, the trash, and a clean stop.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ferovault_store::{Exchange, Manifest, Store};
+
+const EXE: &str = env!("CARGO_BIN_EXE_ferovault-server");
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    config: PathBuf,
+    data: PathBuf,
+    api: SocketAddr,
+    proxy: SocketAddr,
+}
+
+fn world(extra: &str) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let (api, proxy) = (free_port(), free_port());
+    let config = dir.path().join("ferovault.toml");
+    let q = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
+    std::fs::write(
+        &config,
+        format!(
+            "data_dir = \"{}\"\nca_secret = \"{}\"\n{extra}\n[proxy]\nlisten = \"127.0.0.1:{proxy}\"\n\
+             [api]\nlisten = \"127.0.0.1:{api}\"\n",
+            q(&data),
+            q(&dir.path().join("secret").join("ca.secret")),
+        ),
+    )
+    .unwrap();
+    World {
+        config,
+        data,
+        api: format!("127.0.0.1:{api}").parse().unwrap(),
+        proxy: format!("127.0.0.1:{proxy}").parse().unwrap(),
+        _dir: dir,
+    }
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start(w: &World) -> Running {
+    let child = Command::new(EXE)
+        .args(["run", "--config"])
+        .arg(&w.config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let r = Running(child);
+    let until = Instant::now() + Duration::from_secs(60);
+    while TcpStream::connect(w.api).is_err() {
+        assert!(Instant::now() < until, "the API did not come up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    r
+}
+
+fn token(w: &World) -> String {
+    std::fs::read_to_string(w.data.join("admin.token"))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+/// One HTTP/1.1 request; the status and the body.
+fn raw(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req += &format!("{k}: {v}\r\n");
+    }
+    if !body.is_empty() {
+        req += &format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+    }
+    req += "\r\n";
+    req += body;
+    s.write_all(req.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let status = out[9..12].parse().unwrap();
+    let body = out.split_once("\r\n\r\n").map_or("", |x| x.1).to_string();
+    (status, body)
+}
+
+struct Api<'a> {
+    w: &'a World,
+    host: String,
+    auth: String,
+}
+
+impl<'a> Api<'a> {
+    fn new(w: &'a World) -> Self {
+        Self {
+            w,
+            host: w.api.to_string(),
+            auth: format!("Bearer {}", token(w)),
+        }
+    }
+
+    fn call(&self, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+        let (st, b) = raw(
+            self.w.api,
+            method,
+            &format!("/api/v1{path}"),
+            &[("Host", &self.host), ("Authorization", &self.auth)],
+            body,
+        );
+        (
+            st,
+            serde_json::from_str(&b).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    fn ok(&self, method: &str, path: &str, body: &str) -> serde_json::Value {
+        let (st, v) = self.call(method, path, body);
+        assert_eq!(st, 200, "{method} {path}: {v}");
+        v
+    }
+}
+
+/// `GET http://127.0.0.1:<site>/` through the proxy.
+fn through_proxy(proxy: SocketAddr, site: SocketAddr) -> Result<String, std::io::Error> {
+    let mut s = TcpStream::connect(proxy)?;
+    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    s.write_all(
+        format!("GET http://{site}/ HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )?;
+    let mut out = String::new();
+    s.read_to_string(&mut out)?;
+    Ok(out)
+}
+
+/// A site that answers every request with "hello from the site".
+fn site() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = "hello from the site";
+            let _ = s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    addr
+}
+
+#[test]
+fn the_api_checks_every_request() {
+    let w = world("");
+    let _s = start(&w);
+    let t = format!("Bearer {}", token(&w));
+    let host = w.api.to_string();
+    let path = "/api/v1/status";
+    // Control: the right host and token pass.
+    assert_eq!(
+        raw(
+            w.api,
+            "GET",
+            path,
+            &[("Host", &host), ("Authorization", &t)],
+            ""
+        )
+        .0,
+        200
+    );
+    for alt in ["localhost", "[::1]"] {
+        let h = format!("{alt}:{}", w.api.port());
+        assert_eq!(
+            raw(
+                w.api,
+                "GET",
+                path,
+                &[("Host", &h), ("Authorization", &t)],
+                ""
+            )
+            .0,
+            200,
+            "{h}"
+        );
+    }
+    let (st, body) = raw(w.api, "GET", path, &[("Host", &host)], "");
+    assert_eq!(st, 401);
+    assert!(body.contains("admin token"), "{body}");
+    let wrong = format!("Bearer {}", "0".repeat(64));
+    assert_eq!(
+        raw(
+            w.api,
+            "GET",
+            path,
+            &[("Host", &host), ("Authorization", &wrong)],
+            ""
+        )
+        .0,
+        401
+    );
+    // A web page: it has an Origin, or (DNS rebinding) its own host name.
+    let (st, body) = raw(
+        w.api,
+        "GET",
+        path,
+        &[
+            ("Host", &host),
+            ("Authorization", &t),
+            ("Origin", "https://evil.example"),
+        ],
+        "",
+    );
+    assert_eq!(st, 403);
+    assert!(body.contains("web pages"), "{body}");
+    let evil = format!("evil.example:{}", w.api.port());
+    assert_eq!(
+        raw(
+            w.api,
+            "GET",
+            path,
+            &[("Host", &evil), ("Authorization", &t)],
+            ""
+        )
+        .0,
+        403
+    );
+    assert_eq!(raw(w.api, "GET", path, &[("Authorization", &t)], "").0, 403);
+    // Unknown paths are behind the checks too.
+    assert_eq!(
+        raw(w.api, "GET", "/api/v1/nope", &[("Host", &host)], "").0,
+        401
+    );
+    assert_eq!(
+        raw(
+            w.api,
+            "GET",
+            "/api/v1/nope",
+            &[("Host", &host), ("Authorization", &t)],
+            ""
+        )
+        .0,
+        404
+    );
+}
+
+#[test]
+fn the_proxy_stops_and_starts_while_the_api_stays_up() {
+    let w = world("");
+    let site = site();
+    let _s = start(&w);
+    let api = Api::new(&w);
+    let st = api.ok("GET", "/status", "");
+    assert_eq!(st["proxy"]["running"], true);
+    assert_eq!(st["proxy"]["listen"], w.proxy.to_string());
+    assert!(
+        through_proxy(w.proxy, site)
+            .unwrap()
+            .ends_with("hello from the site")
+    );
+
+    let p = api.ok("POST", "/proxy/stop", "");
+    assert_eq!(p["running"], false);
+    assert!(
+        TcpStream::connect(w.proxy).is_err(),
+        "the proxy port still accepts"
+    );
+    // The API still answers, several times.
+    for _ in 0..3 {
+        assert_eq!(api.ok("GET", "/status", "")["proxy"]["running"], false);
+    }
+    assert_eq!(
+        api.ok("POST", "/proxy/stop", "")["running"],
+        false,
+        "stop twice"
+    );
+
+    let p = api.ok("POST", "/proxy/start", "");
+    assert_eq!(p["running"], true);
+    assert!(
+        through_proxy(w.proxy, site)
+            .unwrap()
+            .ends_with("hello from the site")
+    );
+    assert_eq!(
+        api.ok("POST", "/proxy/start", "")["running"],
+        true,
+        "start twice"
+    );
+}
+
+#[test]
+fn the_mode_changes_at_once_and_survives_a_proxy_restart() {
+    let w = world("");
+    let site = site();
+    let _s = start(&w);
+    let api = Api::new(&w);
+    assert_eq!(api.ok("GET", "/mode", "")["mode"], "live");
+    assert_eq!(
+        api.ok("PUT", "/mode", r#"{"mode":"offline"}"#)["mode"],
+        "offline"
+    );
+    // Offline: nothing reaches the site; the proxy answers itself.
+    let r = through_proxy(w.proxy, site).unwrap();
+    assert!(!r.contains("hello from the site"), "{r}");
+    api.ok("POST", "/proxy/stop", "");
+    api.ok("POST", "/proxy/start", "");
+    assert_eq!(
+        api.ok("GET", "/status", "")["proxy"]["mode"]["mode"],
+        "offline"
+    );
+    assert!(
+        !through_proxy(w.proxy, site)
+            .unwrap()
+            .contains("hello from the site")
+    );
+    // Control: back to live, the site answers again.
+    api.ok("PUT", "/mode", r#"{"mode":"live"}"#);
+    assert!(
+        through_proxy(w.proxy, site)
+            .unwrap()
+            .ends_with("hello from the site")
+    );
+    let tt = api.ok(
+        "PUT",
+        "/mode",
+        r#"{"mode":"time-travel","as_of":1767225600000}"#,
+    );
+    assert_eq!(tt["as_of"], 1_767_225_600_000_i64);
+    assert_eq!(api.call("PUT", "/mode", r#"{"mode":"sideways"}"#).0, 400);
+}
+
+fn add(store: &Store, url: &str, at: i64) -> i64 {
+    let mut b = store.batch();
+    let mut m = Manifest::new(url.to_string(), at);
+    let h = b.put(format!("page {url} {at}").as_bytes()).unwrap();
+    m.exchanges.push(Exchange {
+        started_at: at,
+        method: "GET".into(),
+        url: url.into(),
+        request_headers: vec![],
+        request_body: None,
+        status: 200,
+        response_headers: vec![],
+        response_body: Some(h),
+        body_note: None,
+    });
+    b.commit(&m).unwrap()
+}
+
+#[test]
+fn captures_come_in_pages_and_go_to_the_trash() {
+    let w = world("");
+    let ids: Vec<i64> = {
+        let store = Store::open(w.data.join("store")).unwrap();
+        (0..250)
+            .map(|i| {
+                let site = if i % 5 == 0 { "b" } else { "a" };
+                add(
+                    &store,
+                    &format!("https://{site}.example/{i}"),
+                    1_700_000_000_000 + i,
+                )
+            })
+            .collect()
+    };
+    let _s = start(&w);
+    let api = Api::new(&w);
+    assert_eq!(api.ok("GET", "/status", "")["store"]["captures"], 250);
+
+    // Three pages of 100, 100 and 50, newest first, with no gap or repeat.
+    let mut seen = Vec::new();
+    let mut before = String::new();
+    let mut pages = 0;
+    loop {
+        let p = api.ok("GET", &format!("/captures?limit=100{before}"), "");
+        pages += 1;
+        seen.extend(
+            p["captures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["id"].as_i64().unwrap()),
+        );
+        match p["next"].as_i64() {
+            Some(n) => before = format!("&before={n}"),
+            None => break,
+        }
+    }
+    let mut want = ids.clone();
+    want.reverse();
+    assert_eq!(seen, want);
+    assert_eq!(pages, 3);
+    let b = api.ok("GET", "/captures?prefix=https://b.example/&limit=1000", "");
+    assert_eq!(b["captures"].as_array().unwrap().len(), 50);
+    assert!(b["next"].is_null());
+    assert_eq!(api.call("GET", "/captures?limit=0", "").0, 400);
+    assert_eq!(api.call("GET", "/captures?limit=1001", "").0, 400);
+    assert_eq!(api.call("GET", "/captures?colour=red", "").0, 400);
+
+    let id = ids[7];
+    let c = api.ok("GET", &format!("/captures/{id}"), "");
+    assert_eq!(c["page_url"], "https://a.example/7");
+    assert!(c.get("trashed_at").is_none());
+    let t = api.ok("DELETE", &format!("/captures/{id}"), "");
+    assert!(t["trashed_at"].as_i64().unwrap() > 0);
+    assert_eq!(api.ok("GET", "/status", "")["store"]["trashed"], 1);
+    let all = api.ok("GET", "/captures?limit=1000", "");
+    assert_eq!(all["captures"].as_array().unwrap().len(), 249);
+    assert!(
+        all["captures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"] != id)
+    );
+    // Shown by id while in the trash; then restored.
+    assert!(api.ok("GET", &format!("/captures/{id}"), "")["trashed_at"].is_i64());
+    assert!(
+        api.ok("POST", &format!("/captures/{id}/restore"), "")
+            .get("trashed_at")
+            .is_none()
+    );
+    assert_eq!(
+        api.ok("GET", "/captures?limit=1000", "")["captures"]
+            .as_array()
+            .unwrap()
+            .len(),
+        250
+    );
+    assert_eq!(api.call("GET", "/captures/999999", "").0, 404);
+    assert_eq!(api.call("DELETE", "/captures/999999", "").0, 404);
+}
+
+#[test]
+fn a_second_server_on_the_same_data_is_refused() {
+    let w = world("");
+    let _s = start(&w);
+    let out = Command::new(EXE)
+        .args(["run", "--config"])
+        .arg(&w.config)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert!(e.contains("in use by another process"), "{e}");
+}
+
+#[test]
+fn a_taken_proxy_port_leaves_the_api_up() {
+    let w = world("");
+    let hold = TcpListener::bind(w.proxy).unwrap();
+    let _s = start(&w);
+    let api = Api::new(&w);
+    assert_eq!(api.ok("GET", "/status", "")["proxy"]["running"], false);
+    let (st, v) = api.call("POST", "/proxy/start", "");
+    assert_eq!(st, 500);
+    assert!(
+        v["error"].as_str().unwrap().contains("cannot listen"),
+        "{v}"
+    );
+    drop(hold);
+    assert_eq!(api.ok("POST", "/proxy/start", "")["running"], true);
+}
+
+#[test]
+fn unsafe_configs_do_not_start() {
+    let w = world("");
+    let text = std::fs::read_to_string(&w.config).unwrap().replace(
+        &format!("listen = \"{}\"", w.api),
+        &format!("listen = \"0.0.0.0:{}\"", w.api.port()),
+    );
+    std::fs::write(&w.config, text).unwrap();
+    let out = Command::new(EXE)
+        .args(["run", "--config"])
+        .arg(&w.config)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("loopback only"));
+    let chk = Command::new(EXE)
+        .args(["config", "check"])
+        .arg(&w.config)
+        .output()
+        .unwrap();
+    assert_eq!(chk.status.code(), Some(1));
+    assert!(!w.data.exists(), "nothing was created");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_the_server_cleanly() {
+    let w = world("");
+    let mut s = start(&w);
+    let pid = s.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    let code = loop {
+        if let Some(st) = s.0.try_wait().unwrap() {
+            break st.code();
+        }
+        assert!(Instant::now() < until, "still running after SIGTERM");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(code, Some(0));
+    assert!(TcpStream::connect(w.api).is_err());
+    assert!(TcpStream::connect(w.proxy).is_err());
+    // The store was closed: it opens here.
+    Store::open(w.data.join("store")).unwrap();
+}

@@ -522,6 +522,20 @@ impl Store {
         index::listed(&db)
     }
 
+    /// One page of captures outside the trash, newest first: at most
+    /// `limit`, with ids below `before` (for the next page, the last id of
+    /// this one), and page URLs starting with `prefix`. Each page is one
+    /// index query, however large the store.
+    pub fn captures_page(
+        &self,
+        before: Option<CaptureId>,
+        prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CaptureInfo>> {
+        let db = self.inner.db();
+        index::listed_page(&db, before, prefix, limit)
+    }
+
     /// Recorded exchanges for exactly this method and URL, newest first.
     pub fn find(&self, method: &str, url: &str) -> Result<Vec<ExchangeRef>> {
         let db = self.inner.db();

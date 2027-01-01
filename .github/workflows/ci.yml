@@ -113,6 +113,14 @@ jobs:
         timeout-minutes: 15
         run: ci/replay-e2e.sh
 
+      # Step 1h: install the server as a real service (systemd, launchd,
+      # Windows service), stop and start the proxy through the admin API
+      # while the API stays up, then uninstall.
+      - name: service end to end
+        shell: bash
+        timeout-minutes: 10
+        run: ci/service-e2e.sh
+
       # Install the CA in the real stores, check that the OS and Chrome
       # trust a leaf, remove it and check again. The arm64 image has no
       # Chrome.

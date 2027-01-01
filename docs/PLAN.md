@@ -106,6 +106,7 @@ Exit test from the design: a marked page opens with the network off.
 | 1f | L | `proxy`: replay matcher with the tiers from DESIGN.md (exact, normalised including POST body, per-site, image variants, empty answers), tier recorded per response, Range requests from full resources, clock freezing (per-site switch, off on challenge pages, CSP hash), `X-FeroVault-Capture` header, the five modes, offline leak blocking including WebSockets, other tunnelled protocols and DNS-free operation | E2E: page recorded, network namespace cut, page and sub-resources replay, also at a different device pixel ratio; no outbound connections in offline mode |
 | 1g | S | Free-space reserve: recording stops before the disk is full, with an alert | Test with a small loop-mounted or quota-limited volume |
 | 1h | M | `api` + `server`: admin API on its own port, localhost-only by default; service install (systemd, launchd, Windows service); config file | Server runs as a service on all 3 OSes; proxy can be stopped while the API stays up |
+| 1h1 | S | Mark a page through the API: the server fetches it through the proxy and records it, even without a rule (decision during 1h) | A marked URL is in the store and replays offline |
 | 1i | M | Pairing and roles: one-time code, per-device key (mTLS client certificate from a separate admin CA), viewer/archiver/admin, audit log, revocation | Revoked device is refused; extension role cannot delete |
 | 1j | M | `client` + `cli`: mark, list, show, delete, mode, pair, status; local recovery commands without the API | CLI covers every phase-1 API call |
 | 1k | M | `extension` (basic): set the proxy, archive this page (with cache-bypassing reload), mode per tab or site, capture-date badge | Manual test in Chrome and Firefox; automated tests with Playwright where possible |
@@ -115,7 +116,7 @@ Exit test from the design: a marked page opens with the network off.
 
 Exit test: scheduled crawls run and the disk reserve holds.
 
-Order (decision after 2h): steps 1h, 1i and 1j of phase 1 (server and admin API, pairing and roles, client and CLI) come before 2i, because the console needs the admin API. Each is its own PR.
+Order (decision after 2h): steps 1h, 1h1, 1i and 1j of phase 1 (server and admin API, marking, pairing and roles, client and CLI) and 2h2 come before 2i, because the console needs the admin API. Each is its own PR.
 
 | Step | Size | Work | Done when |
 | --- | --- | --- | --- |
@@ -131,6 +132,7 @@ Order (decision after 2h): steps 1h, 1i and 1j of phase 1 (server and admin API,
 | 2g | S | Alerts: console, email, webhook, syslog, RSS | Each sink has an integration test |
 | 2h | M | Quotas (80% warning, 95% cleanup), retention including thinning, pins, trash, cleanup order from the design | Cleanup preview equals what is actually removed |
 | 2h1 | S | Pins and the trash also in the capture log (new record kinds, log version 2; a version-1 log is rewritten on open), so an index rebuild keeps them (decision after 2h) | A rebuilt index has the same pins and trash; crash at every step keeps them |
+| 2h2 | M | The server runs the scheduler, crawls, change alerts and cleanup (daily and after crawls), with the paused scopes kept across restarts (decision during 1h) | Scheduled crawls run in a running server; a full quota pauses recording until a cleanup finds room |
 | 2i | L | `console`: server tree, Disk space, Captures, Rules, Jobs, Changes, Devices, Audit log; paged lists; previews as images or plain text only | Works against a server with 1 million synthetic captures over a slow link |
 | 2j | M | Full-text search (tantivy, PDF text) and dead-link rescue | Search finds PDF text; a removed site opens from the archive in fallback mode |
 | 2k | S | Instant-save rolling buffer, bookmark import | Bookmark file from Chrome and Firefox imported |
