@@ -32,6 +32,7 @@
 //! the jobs to resume with [`Crawler::run`]. What was fetched is not
 //! fetched again.
 
+mod alerts;
 mod chromium;
 pub mod cron;
 mod fetch;
@@ -63,11 +64,12 @@ pub use queue::{JobId, Kind, Progress};
 pub use robots::Robots;
 pub use sampler::HttpSampler;
 
+pub use alerts::{AlertReport, MAX_ALERT_TRIES};
 use ferovault_compare::site::{PageVersion, page_verdict};
 use ferovault_compare::structure::{Structure, compare_structure};
 use ferovault_compare::visual::{Image, compare_images, highlight};
 use ferovault_compare::{Noise, Step as CompareStep, Text, Verdict, conditional_headers};
-pub use queue::{ChangeRecord, PageState};
+pub use queue::{AlertLog, ChangeRecord, PageState, StoredChange};
 use queue::{Item, Next, Queue};
 
 /// Tries per URL before it is given up.
@@ -136,6 +138,11 @@ pub struct Report {
     pub screenshots_archived: u64,
     /// Screenshots the proxy had no open capture for.
     pub screenshots_lost: u64,
+    /// Alerts delivered at the end of the run (this run's changes and
+    /// retries).
+    pub alerts_sent: u64,
+    /// Alerts that failed at the end of the run.
+    pub alerts_failed: u64,
     /// The run stopped because it was asked to, not because it finished.
     pub stopped: bool,
 }
@@ -157,7 +164,7 @@ impl std::fmt::Debug for Crawler {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -436,6 +443,10 @@ impl Crawler {
             b.close().await;
         }
         self.queue.finish(job, now_ms())?;
+        // Alerts for this run's changes, and retries of earlier ones.
+        let a = self.send_alerts().await?;
+        report.alerts_sent = a.sent;
+        report.alerts_failed = a.failed + a.given_up;
         Ok(report)
     }
 

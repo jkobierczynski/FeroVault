@@ -3,7 +3,7 @@
 
 //! Capture comparison, the five steps of DESIGN.md (Comparison), noise
 //! suggestions, and comparisons on demand from the archive (two captures,
-//! or a whole site at two moments). Alerts come in 2g.
+//! or a whole site at two moments).
 //!
 //! 1. **Conditional request**: [`conditional_headers`] makes
 //!    `If-None-Match` and `If-Modified-Since` from the last response. A
@@ -24,7 +24,10 @@
 //!
 //! [`Noise`] follows which regions change from check to check, and
 //! suggests ignoring a region that changed in [`STREAK`] checks in a row.
+//!
+//! [`alert`] sends a significant change to its sinks.
 
+pub mod alert;
 pub mod archive;
 mod noise;
 pub mod site;

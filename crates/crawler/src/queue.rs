@@ -115,6 +115,30 @@ pub struct ChangeRecord {
     pub highlight: Option<Vec<u8>>,
 }
 
+/// A change with its id and rule, as stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredChange {
+    /// Its id.
+    pub id: i64,
+    /// The rule that found it.
+    pub rule: String,
+    /// The change (without the highlight image).
+    pub change: ChangeRecord,
+}
+
+/// Tries to send one change to one sink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlertLog {
+    /// The change.
+    pub change: i64,
+    /// How often it was tried.
+    pub attempts: u32,
+    /// When it went out (ms), if it did.
+    pub sent_ms: Option<i64>,
+    /// The last error.
+    pub error: Option<String>,
+}
+
 /// What comes next.
 #[derive(Debug)]
 pub enum Next {
@@ -198,6 +222,18 @@ CREATE TABLE IF NOT EXISTS suggestion (
     region TEXT NOT NULL,
     at_ms INTEGER NOT NULL,
     PRIMARY KEY (rule, url, region)
+);
+CREATE TABLE IF NOT EXISTS alert_sink (
+    name TEXT PRIMARY KEY,
+    since INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS alert_sent (
+    change INTEGER NOT NULL,
+    sink TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    sent_ms INTEGER,
+    error TEXT,
+    PRIMARY KEY (change, sink)
 );
 CREATE TABLE IF NOT EXISTS host (
     job INTEGER NOT NULL,
@@ -518,6 +554,121 @@ impl Queue {
                 structure: r.get(5)?,
                 visual: r.get(6)?,
                 highlight: r.get(7)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// The last change a sink is not told about: the newest change when
+    /// the sink was first seen. A new sink does not get old changes.
+    pub fn alert_since(&self, sink: &str) -> Result<i64> {
+        let db = self.db();
+        db.execute(
+            "INSERT OR IGNORE INTO alert_sink (name, since)
+             VALUES (?1, (SELECT COALESCE(MAX(id), 0) FROM change))",
+            [sink],
+        )?;
+        db.query_row(
+            "SELECT since FROM alert_sink WHERE name = ?1",
+            [sink],
+            |r| r.get(0),
+        )
+    }
+
+    /// Significant changes after `since` not yet sent to `sink`, with
+    /// fewer than `max_attempts` tries, oldest first.
+    pub fn pending_alerts(
+        &self,
+        sink: &str,
+        since: i64,
+        max_attempts: u32,
+    ) -> Result<Vec<StoredChange>> {
+        self.stored_changes(
+            "WHERE c.significant = 1 AND c.id > ?2
+               AND NOT EXISTS (SELECT 1 FROM alert_sent s
+                   WHERE s.change = c.id AND s.sink = ?1
+                     AND (s.sent_ms IS NOT NULL OR s.attempts >= ?3))
+             ORDER BY c.id",
+            params![sink, since, max_attempts],
+        )
+    }
+
+    /// The last `limit` changes sent to `sink`, newest first.
+    pub fn sent_alerts(&self, sink: &str, limit: usize) -> Result<Vec<StoredChange>> {
+        self.stored_changes(
+            "JOIN alert_sent s ON s.change = c.id AND s.sink = ?1
+             WHERE s.sent_ms IS NOT NULL ORDER BY c.id DESC LIMIT ?2",
+            params![sink, limit as i64],
+        )
+    }
+
+    fn stored_changes(&self, tail: &str, p: impl rusqlite::Params) -> Result<Vec<StoredChange>> {
+        let db = self.db();
+        let mut st = db.prepare(&format!(
+            "SELECT c.id, c.rule, c.url, c.at_ms, c.ratio, c.significant, c.diff,
+                    c.structure, c.visual
+             FROM change c {tail}"
+        ))?;
+        st.query_map(p, |r| {
+            Ok(StoredChange {
+                id: r.get(0)?,
+                rule: r.get(1)?,
+                change: ChangeRecord {
+                    url: r.get(2)?,
+                    at_ms: r.get(3)?,
+                    ratio: r.get(4)?,
+                    significant: r.get(5)?,
+                    diff: r.get(6)?,
+                    structure: r.get(7)?,
+                    visual: r.get(8)?,
+                    highlight: None,
+                },
+            })
+        })?
+        .collect()
+    }
+
+    /// Note one try to send `change` to `sink`. Returns the number of
+    /// tries so far.
+    pub fn note_alert(
+        &self,
+        change: i64,
+        sink: &str,
+        outcome: std::result::Result<(), &str>,
+        now_ms: i64,
+    ) -> Result<u32> {
+        let (sent, error) = match outcome {
+            Ok(()) => (Some(now_ms), None),
+            Err(e) => (None, Some(e)),
+        };
+        let db = self.db();
+        db.execute(
+            "INSERT INTO alert_sent (change, sink, attempts, sent_ms, error)
+             VALUES (?1, ?2, 1, ?3, ?4)
+             ON CONFLICT (change, sink) DO UPDATE SET
+                 attempts = attempts + 1, sent_ms = excluded.sent_ms, error = excluded.error",
+            params![change, sink, sent, error],
+        )?;
+        db.query_row(
+            "SELECT attempts FROM alert_sent WHERE change = ?1 AND sink = ?2",
+            params![change, sink],
+            |r| r.get::<_, i64>(0).map(|n| n as u32),
+        )
+    }
+
+    /// What was tried for `sink`: (change, tries, sent at, last error),
+    /// oldest first.
+    pub fn alert_log(&self, sink: &str) -> Result<Vec<AlertLog>> {
+        let db = self.db();
+        let mut st = db.prepare(
+            "SELECT change, attempts, sent_ms, error FROM alert_sent WHERE sink = ?1 ORDER BY change",
+        )?;
+        st.query_map([sink], |r| {
+            Ok(AlertLog {
+                change: r.get(0)?,
+                attempts: r.get::<_, i64>(1)? as u32,
+                sent_ms: r.get(2)?,
+                error: r.get(3)?,
             })
         })?
         .collect()

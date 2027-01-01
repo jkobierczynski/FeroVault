@@ -37,7 +37,9 @@ url = "2.5"
 x509-parser = "0.18"
 
 [dev-dependencies]
-# For the proxy's shared test helpers (tests/common).
+# For the proxy's shared test helpers (tests/common), and the alert
+# stand-ins of compare's tests/sinks.
+base64 = "0.23"
 ferovault-ca = { path = "../ca" }
 ferovault-store = { path = "../store" }
 tempfile = "3"

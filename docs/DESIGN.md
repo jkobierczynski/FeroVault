@@ -237,7 +237,7 @@ quota = "10GB"
 
 **Dry run.** Every rule can be tested before it is saved. The result lists matching URLs already seen, the rule that decided each one, and an estimated size based on a small sample crawl. The sample starts at the rule's `crawl.start` URLs, follows links the rule would archive up to its depth, and multiplies the bytes kept per page by `max_pages`. `ferovault rules dry-run` runs it against a store. The sample pages are fetched through the proxy, marked so that they are not archived, with robots.txt and the rate obeyed; the command line gets the sample once it can reach a running server.
 
-**Rule file.** Besides `[[rule]]`, a file has `never_archive`, a server `quota`, and `[[collection]]` entries with their own `quota` and `retain`. Unknown keys are refused, so a typo is an error, and all problems are listed at once. Sizes use KB, MB and GB (powers of 1000) or KiB, MiB and GiB (powers of 1024). Retention is `keep = "all"`, `"changed-only"`, `"last"` (with `last = N`) or `"thinning"` (with steps, or the default above). `[rule.crawl]` also has `robots` (default true), `private_network` (default false), `consent_cookie`, `consent_click`, `screenshots` (default false; needs `engine = "chromium"`), and `interval_min` and `interval_max` for `schedule = "adaptive"`. `[rule.compare]` has `ignore`, `alert_at`, `conditional` (default true), `structure` and `visual` (both default false). The `crawl`, `compare` and `retain` settings are checked when the file is loaded and used by their own steps.
+**Rule file.** Besides `[[rule]]`, a file has `never_archive`, a server `quota`, `[[alert]]` entries, `console_url`, and `[[collection]]` entries with their own `quota` and `retain`. Unknown keys are refused, so a typo is an error, and all problems are listed at once. Sizes use KB, MB and GB (powers of 1000) or KiB, MiB and GiB (powers of 1024). Retention is `keep = "all"`, `"changed-only"`, `"last"` (with `last = N`) or `"thinning"` (with steps, or the default above). `[rule.crawl]` also has `robots` (default true), `private_network` (default false), `consent_cookie`, `consent_click`, `screenshots` (default false; needs `engine = "chromium"`), and `interval_min` and `interval_max` for `schedule = "adaptive"`. `[rule.compare]` has `ignore`, `alert_at`, `conditional` (default true), `structure` and `visual` (both default false). `[[alert]]` and `console_url` are described under Alerts. The `crawl`, `compare` and `retain` settings are checked when the file is loaded and used by their own steps.
 
 ## Comparison
 
@@ -284,6 +284,54 @@ How the scheduler works:
 **Noise control.** Most false alarms come from dates, ads, counters and session tokens. Regions can be ignored by selector or by clicking on them. When the same region changes in several checks in a row, FeroVault suggests ignoring it.
 
 **Alerts.** A change above the threshold can go to the console, email, a webhook, syslog or an RSS feed. An alert contains the text difference and a link to the comparison.
+
+Each place is an `[[alert]]` in the rule file, with one sink table:
+
+```toml
+console_url = "https://ferovault.lan:8443"
+
+[[alert]]
+name  = "advisories by mail"
+rules = ["Vendor advisories"]   # default: every rule
+[alert.email]
+smtp         = "smtp.example.com:587"
+user         = "ferovault"
+password_env = "FEROVAULT_SMTP_PASSWORD"
+from         = "FeroVault <ferovault@example.com>"
+to           = ["me@example.com"]
+
+[[alert]]
+name = "console"
+[alert.console]
+
+[[alert]]
+name = "chat"
+[alert.webhook]
+url        = "https://hooks.example.com/ferovault"
+secret_env = "FEROVAULT_HOOK_SECRET"
+
+[[alert]]
+name = "log server"
+[alert.syslog]
+address  = "udp://logs.example.com:514"
+facility = "local3"
+
+[[alert]]
+name = "feed"
+[alert.rss]
+file  = "/var/lib/ferovault/changes.xml"
+items = 50
+```
+
+- **Which changes.** A change goes to an alert when it is at or above its rule's `alert_at`, and the alert lists the rule in `rules` or has no `rules`. Without `alert_at` a rule sends no alerts.
+- **Link.** With `console_url`, the link is `<console_url>/changes/<id>`, the comparison in the console. Without it, alerts have no link.
+- **Secrets.** Passwords and webhook secrets are not written in the rule file, which the console and the extension edit. `password_env` and `secret_env` name the environment variable that holds them.
+- **Console.** The alert is kept for the console's list of changes, and logged as a warning.
+- **Email.** `tls` is `"starttls"` (the default; the upgrade is required), `"tls"` (port 465) or `"none"`. A password is never sent with `"none"`. `ca` adds a private CA's certificate; otherwise the system's CAs are trusted. The mail is plain text in UTF-8.
+- **Webhook.** A JSON POST with `id`, `rule`, `url`, `at`, `ratio`, `title`, `diff`, `structure`, `visual` and `link`. With `secret_env`, `X-FeroVault-Signature: sha256=<hex>` holds the HMAC-SHA256 of the body. Any 2xx answer counts as delivered. `ca` works as for email.
+- **Syslog.** `udp://host:port` and `tcp://host:port` get RFC 5424 messages (octet counting on TCP), `unix:/path` the local form that `syslog(3)` writes (default `unix:/dev/log`). Severity is notice, the default facility is `daemon`. A message is one line of at most 2048 bytes: the title, the link and the difference.
+- **RSS.** The file is rewritten with the latest `items` alerts (default 50), newest first, and replaced in one step so a reader never sees half a feed. Serve it with any web server or open it in a feed reader.
+- **Delivery.** Alerts go out at the end of each crawl run. Each change is sent once per alert. A failed send is tried again at the next run, up to 5 times, and the log says when it is given up. An alert added later starts with the changes found after it.
 
 ## Storage and disk space
 

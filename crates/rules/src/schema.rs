@@ -45,6 +45,16 @@
 //! ignore_params    = ["sid"]
 //! ignore_json_keys = ["ts", "requestId"]
 //! freeze_clock     = false
+//!
+//! [[alert]]
+//! name  = "advisories by mail"
+//! rules = ["Vendor advisories"]        # default: every rule
+//! [alert.email]
+//! smtp         = "smtp.example.com:587"
+//! user         = "ferovault"
+//! password_env = "FEROVAULT_SMTP_PASSWORD"
+//! from         = "ferovault@example.com"
+//! to           = ["me@example.com"]
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -67,6 +77,141 @@ pub struct RulesFile {
     /// The rules, highest first.
     #[serde(default, rename = "rule", skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<RuleSpec>,
+    /// Where change alerts go.
+    #[serde(default, rename = "alert", skip_serializing_if = "Vec::is_empty")]
+    pub alerts: Vec<AlertSpec>,
+    /// The console's address, for the link in an alert
+    /// (`<console_url>/changes/<id>`). Without it alerts have no link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_url: Option<String>,
+}
+
+/// One place alerts go: a name, the rules it listens to, and exactly one
+/// of the sink tables.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertSpec {
+    /// Unique among the alerts; delivery is tracked under this name.
+    pub name: String,
+    /// Rules whose changes go here (empty: every rule).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    /// A notice in the console, and a line in the server log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<ConsoleSink>,
+    /// A mail over SMTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<EmailSink>,
+    /// A JSON POST.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<WebhookSink>,
+    /// A syslog message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syslog: Option<SyslogSink>,
+    /// An item in an RSS file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss: Option<RssSink>,
+}
+
+/// `[alert.console]`: no settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleSink {}
+
+/// How the mail connection is encrypted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmtpTls {
+    /// Plain connection upgraded with STARTTLS, which must succeed (port 587).
+    #[default]
+    Starttls,
+    /// TLS from the start (port 465).
+    Tls,
+    /// No encryption. Only without `user`: a password is never sent in the
+    /// clear.
+    None,
+}
+
+/// `[alert.email]`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmailSink {
+    /// `host` or `host:port` (port default: 587, 465 with `tls = "tls"`,
+    /// 25 with `tls = "none"`).
+    pub smtp: String,
+    /// Encryption (default `"starttls"`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub tls: SmtpTls,
+    /// Login name, if the server needs one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// The environment variable that holds the password. The password is
+    /// not written in the rule file, which the console and extension edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_env: Option<String>,
+    /// A private CA's certificate (PEM file) that the server's
+    /// certificate may also chain to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<std::path::PathBuf>,
+    /// Sender: `a@b.example` or `Name <a@b.example>`.
+    pub from: String,
+    /// Recipients.
+    pub to: Vec<String>,
+}
+
+/// `[alert.webhook]`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookSink {
+    /// `https://` or `http://` address that gets the POST.
+    pub url: String,
+    /// The environment variable with a shared secret. With it, the body's
+    /// HMAC-SHA256 goes in `X-FeroVault-Signature: sha256=<hex>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<String>,
+    /// A private CA's certificate (PEM file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<std::path::PathBuf>,
+}
+
+/// `[alert.syslog]`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyslogSink {
+    /// `udp://host:port`, `tcp://host:port` (RFC 5424, octet counting on
+    /// TCP) or `unix:/path` (the local form, as `syslog(3)` sends it).
+    /// Default `unix:/dev/log`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Facility name (default `"daemon"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facility: Option<String>,
+}
+
+/// `[alert.rss]`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RssSink {
+    /// The feed file, rewritten on each alert. Serve it with any web
+    /// server, or open it in a feed reader.
+    pub file: std::path::PathBuf,
+    /// How many alerts the feed keeps (default 50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<u32>,
+    /// The feed's title (default `"FeroVault changes"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Syslog facility names, in code order (kern = 0).
+pub const FACILITIES: [&str; 24] = [
+    "kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv",
+    "ftp", "ntp", "audit", "alert", "clock", "local0", "local1", "local2", "local3", "local4",
+    "local5", "local6", "local7",
+];
+
+fn is_default<T: Default + PartialEq>(t: &T) -> bool {
+    *t == T::default()
 }
 
 /// A collection's own limits.
