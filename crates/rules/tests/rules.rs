@@ -101,6 +101,9 @@ consent_cookie = "no equals sign"
 consent_click = "button[["
 schedule = "0 3 * * *"
 interval_min = "1h"
+screenshots = true
+[rule.compare]
+visual = true
 
 [[rule]]
 name = "a"
@@ -125,6 +128,8 @@ thinning = [{ one_per = "1d" }, { within = "7d" }]
         "rule \"a\": crawl.start[0]",
         "rule \"a\": crawl.consent_cookie",
         "rule \"a\": crawl.consent_click",
+        "rule \"a\": compare.visual",
+        "rule \"a\": crawl.screenshots",
         "rule \"a\": crawl",
         "rule \"a\": retain.thinning[0]",
         "rule \"a\": retain.thinning[1]",

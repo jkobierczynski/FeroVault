@@ -7,14 +7,25 @@
 //! ferovault --version
 //! ferovault rules check FILE
 //! ferovault rules dry-run FILE RULE [--store DIR]
+//! ferovault compare captures OLD NEW --store DIR [--highlight OUT.png]
+//! ferovault compare site PREFIX OLD_FROM..OLD_TO NEW_FROM..NEW_TO --store DIR
+//! ferovault compare images OLD.png NEW.png [--highlight OUT.png]
 //! ```
 //!
 //! `rules dry-run` lists the URLs already in the store (opened read-only
 //! by path; the server must not hold it) that the rule covers, with the
 //! rule that decides each one. The sample crawl comes with the crawler.
+//!
+//! `compare captures` compares two captures by id with all five steps
+//! (screenshots when both have one). `compare site` compares the pages
+//! under a URL prefix captured in two periods (RFC 3339 times, for example
+//! `2026-01-01T00:00:00Z..2026-01-02T00:00:00Z`): added, removed and
+//! changed pages. `compare images` compares two screenshots. The store is
+//! opened by path; the server must not hold it.
 
 use std::process::ExitCode;
 
+use ferovault_compare::{archive, visual};
 use ferovault_rules::{RuleSet, Seen, dry_run};
 
 const NAME: &str = "ferovault";
@@ -22,7 +33,10 @@ const NAME: &str = "ferovault";
 const USAGE: &str = "usage:
   ferovault --version
   ferovault rules check FILE
-  ferovault rules dry-run FILE RULE [--store DIR]";
+  ferovault rules dry-run FILE RULE [--store DIR]
+  ferovault compare captures OLD NEW --store DIR [--highlight OUT.png]
+  ferovault compare site PREFIX OLD_FROM..OLD_TO NEW_FROM..NEW_TO --store DIR
+  ferovault compare images OLD.png NEW.png [--highlight OUT.png]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,6 +49,20 @@ fn main() -> ExitCode {
         ["rules", "check", file] => check(file),
         ["rules", "dry-run", file, rule] => dry(file, rule, None),
         ["rules", "dry-run", file, rule, "--store", dir] => dry(file, rule, Some(dir)),
+        ["compare", "captures", old, new, "--store", dir] => done(captures(old, new, dir, None)),
+        [
+            "compare",
+            "captures",
+            old,
+            new,
+            "--store",
+            dir,
+            "--highlight",
+            out,
+        ] => done(captures(old, new, dir, Some(out))),
+        ["compare", "site", prefix, old, new, "--store", dir] => done(site(prefix, old, new, dir)),
+        ["compare", "images", old, new] => done(images(old, new, None)),
+        ["compare", "images", old, new, "--highlight", out] => done(images(old, new, Some(out))),
         [] => {
             eprintln!("{USAGE}");
             ExitCode::FAILURE
@@ -138,4 +166,88 @@ fn dry(file: &str, rule: &str, store: Option<&str>) -> ExitCode {
         println!("  {}\t[{by}]\t{}", row.url, row.outcome);
     }
     ExitCode::SUCCESS
+}
+
+fn done(r: Result<(), String>) -> ExitCode {
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn open_store(dir: &str) -> Result<ferovault_store::Store, String> {
+    ferovault_store::Store::open(dir).map_err(|e| format!("{dir}: {e}"))
+}
+
+fn write_png(out: &str, png: &[u8]) -> Result<(), String> {
+    std::fs::write(out, png).map_err(|e| format!("{out}: {e}"))?;
+    println!("highlighted: {out}");
+    Ok(())
+}
+
+fn captures(old: &str, new: &str, dir: &str, out: Option<&str>) -> Result<(), String> {
+    let id = |s: &str| {
+        s.parse::<i64>()
+            .map_err(|_| format!("{s:?}: not a capture id"))
+    };
+    let (old, new) = (id(old)?, id(new)?);
+    let store = open_store(dir)?;
+    let d = archive::compare_captures(&store, old, new, &archive::Options::default())
+        .map_err(|e| e.to_string())?;
+    print!("{d}");
+    match (out, &d.highlighted) {
+        (Some(out), Some(png)) => write_png(out, png),
+        (Some(_), None) => {
+            println!("no changed area to highlight");
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `FROM..TO` in RFC 3339, as milliseconds since the epoch.
+fn period(s: &str) -> Result<std::ops::RangeInclusive<i64>, String> {
+    let t = |p: &str| {
+        time::OffsetDateTime::parse(p, &time::format_description::well_known::Rfc3339)
+            .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64)
+            .map_err(|e| format!("{p:?}: {e}"))
+    };
+    let (a, b) = s
+        .split_once("..")
+        .ok_or_else(|| format!("{s:?}: expected FROM..TO"))?;
+    let (a, b) = (t(a)?, t(b)?);
+    if a > b {
+        return Err(format!("{s:?}: FROM is after TO"));
+    }
+    Ok(a..=b)
+}
+
+fn site(prefix: &str, old: &str, new: &str, dir: &str) -> Result<(), String> {
+    let (old, new) = (period(old)?, period(new)?);
+    let store = open_store(dir)?;
+    let d = archive::compare_site_at(&store, prefix, old, new, &archive::Options::default())
+        .map_err(|e| e.to_string())?;
+    print!("{d}");
+    Ok(())
+}
+
+fn images(old: &str, new: &str, out: Option<&str>) -> Result<(), String> {
+    let read = |p: &str| -> Result<visual::Image, String> {
+        let b = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+        visual::Image::from_png(&b).map_err(|e| format!("{p}: {e}"))
+    };
+    let (a, b) = (read(old)?, read(new)?);
+    let d = visual::compare_images(&a, &b);
+    print!("{d}");
+    match out {
+        Some(out) if !d.is_empty() => write_png(out, &visual::highlight(&b, &d).to_png()),
+        Some(_) => {
+            println!("no changed area to highlight");
+            Ok(())
+        }
+        None => Ok(()),
+    }
 }

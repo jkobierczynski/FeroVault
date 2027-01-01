@@ -87,6 +87,9 @@ pub struct PageState {
     pub links: Vec<String>,
     /// Its noise streaks ([`ferovault_compare::Noise`] as JSON).
     pub noise: Option<String>,
+    /// Its structure, when the rule compares structure
+    /// ([`ferovault_compare::structure::Structure`] as JSON).
+    pub structure: Option<String>,
 }
 
 /// A change found by comparison.
@@ -100,8 +103,16 @@ pub struct ChangeRecord {
     pub ratio: f64,
     /// At or above the rule's `alert_at`.
     pub significant: bool,
-    /// The difference, as the comparison displays it.
+    /// The text difference, as the comparison displays it.
     pub diff: String,
+    /// Links, headings, forms, scripts and headers added and removed
+    /// (step 4), when the rule compares structure.
+    pub structure: Option<String>,
+    /// The changed areas of the screenshot (step 5), when the rule takes
+    /// screenshots.
+    pub visual: Option<String>,
+    /// The new screenshot with the changed areas highlighted (PNG).
+    pub highlight: Option<Vec<u8>>,
 }
 
 /// What comes next.
@@ -159,6 +170,13 @@ CREATE TABLE IF NOT EXISTS page_state (
     text TEXT,
     links TEXT,
     noise TEXT,
+    structure TEXT,
+    PRIMARY KEY (rule, key)
+);
+CREATE TABLE IF NOT EXISTS page_shot (
+    rule TEXT NOT NULL,
+    key TEXT NOT NULL,
+    png BLOB NOT NULL,
     PRIMARY KEY (rule, key)
 );
 CREATE TABLE IF NOT EXISTS change (
@@ -169,7 +187,10 @@ CREATE TABLE IF NOT EXISTS change (
     at_ms INTEGER NOT NULL,
     ratio REAL NOT NULL,
     significant INTEGER NOT NULL,
-    diff TEXT NOT NULL
+    diff TEXT NOT NULL,
+    structure TEXT,
+    visual TEXT,
+    highlight BLOB
 );
 CREATE TABLE IF NOT EXISTS suggestion (
     rule TEXT NOT NULL,
@@ -193,6 +214,23 @@ impl Queue {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch(SCHEMA)?;
+        // Columns added after the table first shipped (2f).
+        for (table, col) in [
+            ("page_state", "structure TEXT"),
+            ("change", "structure TEXT"),
+            ("change", "visual TEXT"),
+            ("change", "highlight BLOB"),
+        ] {
+            let name = col.split(' ').next().expect("name");
+            let has: bool = db.query_row(
+                &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
+                [name],
+                |r| r.get(0),
+            )?;
+            if !has {
+                db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col}"))?;
+            }
+        }
         db.execute(
             "UPDATE item SET state = 'pending' WHERE state = 'fetching'",
             [],
@@ -376,7 +414,7 @@ impl Queue {
     pub fn page_state(&self, rule: &str, key: &str) -> Result<Option<PageState>> {
         self.db()
             .query_row(
-                "SELECT hash, etag, last_modified, text, links, noise FROM page_state
+                "SELECT hash, etag, last_modified, text, links, noise, structure FROM page_state
                  WHERE rule = ?1 AND key = ?2",
                 params![rule, key],
                 |r| {
@@ -390,6 +428,7 @@ impl Queue {
                             .and_then(|j| serde_json::from_str(&j).ok())
                             .unwrap_or_default(),
                         noise: r.get(5)?,
+                        structure: r.get(6)?,
                     })
                 },
             )
@@ -399,10 +438,11 @@ impl Queue {
     /// Keep what this run saw of a page.
     pub fn set_page_state(&self, rule: &str, key: &str, s: &PageState) -> Result<()> {
         self.db().execute(
-            "INSERT INTO page_state (rule, key, hash, etag, last_modified, text, links, noise)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO page_state
+                 (rule, key, hash, etag, last_modified, text, links, noise, structure)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (rule, key) DO UPDATE SET hash = ?3, etag = ?4, last_modified = ?5,
-                 text = ?6, links = ?7, noise = ?8",
+                 text = ?6, links = ?7, noise = ?8, structure = ?9",
             params![
                 rule,
                 key,
@@ -411,8 +451,30 @@ impl Queue {
                 s.last_modified,
                 s.text,
                 serde_json::to_string(&s.links).expect("strings"),
-                s.noise
+                s.noise,
+                s.structure
             ],
+        )?;
+        Ok(())
+    }
+
+    /// The last screenshot of a page (PNG).
+    pub fn page_shot(&self, rule: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        self.db()
+            .query_row(
+                "SELECT png FROM page_shot WHERE rule = ?1 AND key = ?2",
+                params![rule, key],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Keep the last screenshot of a page.
+    pub fn set_page_shot(&self, rule: &str, key: &str, png: &[u8]) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO page_shot (rule, key, png) VALUES (?1, ?2, ?3)
+             ON CONFLICT (rule, key) DO UPDATE SET png = ?3",
+            params![rule, key, png],
         )?;
         Ok(())
     }
@@ -420,9 +482,21 @@ impl Queue {
     /// Record a change found by comparison.
     pub fn add_change(&self, job: JobId, rule: &str, c: &ChangeRecord) -> Result<()> {
         self.db().execute(
-            "INSERT INTO change (job, rule, url, at_ms, ratio, significant, diff)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![job.0, rule, c.url, c.at_ms, c.ratio, c.significant, c.diff],
+            "INSERT INTO change
+                 (job, rule, url, at_ms, ratio, significant, diff, structure, visual, highlight)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                job.0,
+                rule,
+                c.url,
+                c.at_ms,
+                c.ratio,
+                c.significant,
+                c.diff,
+                c.structure,
+                c.visual,
+                c.highlight
+            ],
         )?;
         Ok(())
     }
@@ -431,7 +505,8 @@ impl Queue {
     pub fn changes(&self, job: JobId) -> Result<Vec<ChangeRecord>> {
         let db = self.db();
         let mut st = db.prepare(
-            "SELECT url, at_ms, ratio, significant, diff FROM change WHERE job = ?1 ORDER BY id",
+            "SELECT url, at_ms, ratio, significant, diff, structure, visual, highlight
+             FROM change WHERE job = ?1 ORDER BY id",
         )?;
         st.query_map([job.0], |r| {
             Ok(ChangeRecord {
@@ -440,6 +515,9 @@ impl Queue {
                 ratio: r.get(2)?,
                 significant: r.get(3)?,
                 diff: r.get(4)?,
+                structure: r.get(5)?,
+                visual: r.get(6)?,
+                highlight: r.get(7)?,
             })
         })?
         .collect()

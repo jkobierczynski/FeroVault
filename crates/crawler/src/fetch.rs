@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -77,6 +77,9 @@ pub struct Purpose<'a> {
     pub cookie: Option<&'a str>,
     /// More headers (the comparison's conditional request headers).
     pub extra: &'a [(&'static str, String)],
+    /// Instead of fetching: hand the proxy a file of this kind for the
+    /// open capture of the URL (`PUT`, never sent upstream).
+    pub attach: Option<(&'a str, &'a [u8])>,
 }
 
 /// A response.
@@ -164,6 +167,22 @@ impl Fetcher {
         &self.cfg
     }
 
+    /// Hand the proxy a file (a screenshot) for the capture of `url` that
+    /// is still being recorded. Returns the proxy's status: 204 when it was
+    /// added, 409 when no capture of the URL is open.
+    pub async fn attach(&self, url: &Url, kind: &str, data: &[u8]) -> Result<u16, FetchError> {
+        let p = Purpose {
+            dest: "empty",
+            referer: None,
+            record: false,
+            keep: 0,
+            cookie: None,
+            extra: &[],
+            attach: Some((kind, data)),
+        };
+        Ok(self.get(url, p).await?.status)
+    }
+
     /// GET `url` through the proxy.
     pub async fn get(&self, url: &Url, p: Purpose<'_>) -> Result<Fetched, FetchError> {
         match tokio::time::timeout(self.cfg.timeout, self.get_inner(url, p)).await {
@@ -236,12 +255,19 @@ impl Fetcher {
         } else {
             "no-cors"
         };
-        let token = if p.record {
-            self.cfg.token.clone()
-        } else {
-            format!("{} no-record", self.cfg.token)
+        let token = match (p.attach, p.record) {
+            (Some((kind, _)), _) => format!("{} attach={kind}", self.cfg.token),
+            (None, true) => self.cfg.token.clone(),
+            (None, false) => format!("{} no-record", self.cfg.token),
         };
-        let mut b = hyper::Request::get(target)
+        let method = if p.attach.is_some() {
+            hyper::Method::PUT
+        } else {
+            hyper::Method::GET
+        };
+        let mut b = hyper::Request::builder()
+            .method(method)
+            .uri(target)
             .header("host", authority)
             .header("user-agent", &self.cfg.user_agent)
             .header("accept", accept)
@@ -264,8 +290,12 @@ impl Fetcher {
         {
             b = b.header("cookie", v);
         }
+        let body = p
+            .attach
+            .map(|(_, d)| Bytes::copy_from_slice(d))
+            .unwrap_or_default();
         let req = b
-            .body(Empty::<Bytes>::new())
+            .body(Full::new(body))
             .map_err(|e| FetchError::Url(e.to_string()))?;
         let res = send.send_request(req).await?;
         let (parts, mut body) = res.into_parts();
