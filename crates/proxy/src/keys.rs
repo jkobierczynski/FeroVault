@@ -6,7 +6,7 @@
 use ferovault_store::Hash;
 use ferovault_urlnorm::{CanonicalUrl, ParamLists};
 
-use crate::config::SiteRule;
+use ferovault_rules::Replay;
 
 /// Exact tier: method, canonical URL and the body's hash.
 pub fn exact(method: &str, url: &CanonicalUrl, body: Option<&[u8]>) -> String {
@@ -29,7 +29,7 @@ pub fn normalised(
 /// Per-site tier: like normalised, with the rule's parameters and JSON keys
 /// removed, or the body ignored.
 pub fn site(
-    rule: &SiteRule,
+    rule: &Replay,
     method: &str,
     url: &CanonicalUrl,
     content_type: Option<&str>,
@@ -233,9 +233,9 @@ mod tests {
             normalised("GET", &a, None, None, &p),
             normalised("GET", &b, None, None, &p)
         );
-        let rule = SiteRule {
+        let rule = Replay {
             ignore_params: vec!["sid".into()],
-            ..SiteRule::new(ferovault_urlnorm::Pattern::parse("e.example").unwrap())
+            ..Replay::default()
         };
         let c = canonical("https://e.example/s?sid=77&q=1").unwrap();
         assert_ne!(

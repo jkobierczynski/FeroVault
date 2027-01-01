@@ -24,6 +24,7 @@ use crate::recorder::{Recorded, Recorder};
 use crate::replay::{self, Asked};
 use crate::tee::{Copied, Kept, Spill, Tee};
 use crate::{Mode, ProxyConfig, challenge, strip};
+use ferovault_rules::RuleId;
 
 /// Counts of how requests were answered, for tests and the console.
 #[derive(Default)]
@@ -109,6 +110,7 @@ struct Pending {
     referer: Option<String>,
     content_type: Option<String>,
     body: Option<oneshot::Receiver<Copied>>,
+    rule: RuleId,
 }
 
 impl Handler {
@@ -223,7 +225,7 @@ impl Handler {
         let freeze = mode.is_offline()
             && canonical(&entry.url)
                 .ok()
-                .and_then(|u| s.config.site_rule(&u).and_then(|r| r.freeze_clock))
+                .and_then(|u| s.config.site_rule(&u).and_then(|(_, r)| r.freeze_clock))
                 .unwrap_or(s.config.freeze_clock);
         let store = s.store.clone();
         tokio::task::spawn_blocking(move || {
@@ -281,6 +283,7 @@ impl Handler {
         parts: &hudsucker::hyper::http::request::Parts,
         body: Body,
         url: &CanonicalUrl,
+        rule: RuleId,
     ) -> Body {
         let (headers, logged_in) = strip::request_headers(&parts.headers);
         let referer = header_str(&parts.headers, "referer")
@@ -299,6 +302,7 @@ impl Handler {
             headers,
             logged_in,
             is_document: is_document(&parts.method, &parts.headers),
+            rule,
             referer,
             content_type: header_str(&parts.headers, "content-type").map(str::to_owned),
             body: rx,
@@ -320,10 +324,14 @@ impl Handler {
                 .upstream
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let body = if self.shared.mode().records() && self.shared.config.records(url) {
-            self.record(&parts, body, url)
+        let rule = if self.shared.mode().records() {
+            self.shared.config.records(url)
         } else {
-            body
+            None
+        };
+        let body = match rule {
+            Some(rule) => self.record(&parts, body, url, rule),
+            None => body,
         };
         Request::from_parts(parts, body).into()
     }
@@ -481,6 +489,7 @@ impl HttpHandler for Handler {
                 referer: p.referer,
                 logged_in: p.logged_in || had_password,
                 challenge,
+                rule: p.rule,
             });
         });
         Response::from_parts(parts, body)

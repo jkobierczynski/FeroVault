@@ -201,7 +201,9 @@ async fn excluded_urls_are_intercepted_but_not_recorded() {
     let public = ca("public");
     let site = site(public.clone(), shop()).await;
     let s = setup(&public, |c| {
-        c.exclude = vec![Pattern::parse("**/login*").unwrap()]
+        c.rules = rule_set(
+            "[[rule]]\nname = \"shop\"\ninclude = [\"localhost:*\"]\nexclude = [\"**/login*\"]\n",
+        )
     })
     .await;
     let g = get(

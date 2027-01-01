@@ -84,16 +84,13 @@ impl RequestKeys {
         content_type: Option<&str>,
         body: Option<&[u8]>,
     ) -> Self {
-        let site = cfg
-            .sites
-            .iter()
-            .position(|r| r.site.matches(&url.normalised(&cfg.params)))
-            .map(|i| {
-                format!(
-                    "{i} {}",
-                    keys::site(&cfg.sites[i], method, url, content_type, body, &cfg.params)
-                )
-            });
+        let site = cfg.site_rule(url).map(|(id, r)| {
+            format!(
+                "{} {}",
+                id.0,
+                keys::site(r, method, url, content_type, body, &cfg.params)
+            )
+        });
         let (s, n) = keys::skeleton(url.as_str());
         Self {
             exact: keys::exact(method, url, body),

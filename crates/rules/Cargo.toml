@@ -11,3 +11,11 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+ferovault-urlnorm = { path = "../urlnorm" }
+scraper = "0.29"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+time = { version = "0.3", features = ["macros", "parsing"] }
+toml = "1"

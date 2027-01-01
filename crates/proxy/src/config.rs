@@ -3,7 +3,10 @@
 
 //! What the proxy intercepts and records.
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use ferovault_rules::{Decision, Replay, RuleId, RuleSet};
 
 use ferovault_urlnorm::{CanonicalUrl, ParamLists, Pattern, canonical};
 use rustls::pki_types::CertificateDer;
@@ -21,49 +24,16 @@ pub enum Upstream {
     Roots(Vec<CertificateDer<'static>>),
 }
 
-/// Replay settings for the sites a pattern matches (until the rules crate,
-/// step 2a, reads them from rule files).
-#[derive(Clone, Debug)]
-pub struct SiteRule {
-    /// The URLs it applies to.
-    pub site: Pattern,
-    /// Query parameters ignored when matching, such as a session id.
-    pub ignore_params: Vec<String>,
-    /// JSON keys ignored in request bodies, at any depth, such as
-    /// timestamps and request ids.
-    pub ignore_json_keys: Vec<String>,
-    /// Match requests without looking at their body.
-    pub ignore_body: bool,
-    /// Freeze the clock on these pages in Offline and Time travel mode.
-    /// None: the proxy default.
-    pub freeze_clock: Option<bool>,
-}
-
-impl SiteRule {
-    /// A rule for `site` that changes nothing yet.
-    pub fn new(site: Pattern) -> Self {
-        Self {
-            site,
-            ignore_params: Vec::new(),
-            ignore_json_keys: Vec::new(),
-            ignore_body: false,
-            freeze_clock: None,
-        }
-    }
-}
-
 /// Proxy settings.
 ///
-/// Until the rules crate (step 2a) the record list is a plain list of URL
-/// patterns: a host is intercepted if a pattern could match a URL on it, and
-/// a response is recorded if its normalised URL matches a pattern and no
-/// exclude pattern.
+/// What is recorded comes from the archive rules: a host is intercepted if
+/// a rule could archive a URL on it, a response is recorded if a rule
+/// archives its URL, and the deciding rule's criteria decide what is kept
+/// (see the `rules` crate).
 #[derive(Clone, Debug)]
 pub struct ProxyConfig {
-    /// URLs to record.
-    pub record: Vec<Pattern>,
-    /// URLs never to record, even when `record` matches.
-    pub exclude: Vec<Pattern>,
+    /// The archive rules.
+    pub rules: Arc<RuleSet>,
     /// Hosts never to decrypt. Always wins.
     pub never_intercept: Vec<Pattern>,
     /// Analytics and advertising hosts: never intercepted or recorded.
@@ -87,8 +57,6 @@ pub struct ProxyConfig {
     ///
     /// [`RunningProxy::set_mode`]: crate::RunningProxy::set_mode
     pub mode: Mode,
-    /// Per-site replay settings. The first matching rule applies.
-    pub sites: Vec<SiteRule>,
     /// Freeze `Date` and `Math.random` in replayed pages in Offline and
     /// Time travel mode.
     pub freeze_clock: bool,
@@ -97,8 +65,7 @@ pub struct ProxyConfig {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
-            record: Vec::new(),
-            exclude: Vec::new(),
+            rules: Arc::new(RuleSet::empty()),
             never_intercept: Vec::new(),
             trackers: Trackers::default(),
             params: ParamLists::default(),
@@ -108,7 +75,6 @@ impl Default for ProxyConfig {
             page_idle: Duration::from_secs(10),
             upstream: Upstream::Platform,
             mode: Mode::Live,
-            sites: Vec::new(),
             freeze_clock: true,
         }
     }
@@ -141,7 +107,7 @@ impl ProxyConfig {
         if archived && matches!(mode, Mode::ArchiveFirst | Mode::LiveWithFallback) {
             return true;
         }
-        self.record.iter().any(|p| p.may_match_site(&site))
+        self.rules.may_archive_site(&site)
     }
 
     /// Whether `site` is on the never-intercept list.
@@ -149,21 +115,23 @@ impl ProxyConfig {
         self.never_intercept.iter().any(|p| p.may_match_site(site))
     }
 
-    /// The first site rule for `url`.
-    pub fn site_rule(&self, url: &CanonicalUrl) -> Option<&SiteRule> {
-        let n = url.normalised(&self.params);
-        self.sites.iter().find(|r| r.site.matches(&n))
+    /// The replay settings for `url`: those of the rule that archives it.
+    pub fn site_rule(&self, url: &CanonicalUrl) -> Option<(RuleId, &Replay)> {
+        self.rules.replay_for(&url.normalised(&self.params))
     }
 
-    /// Whether to record a response for `url`, which is already canonical.
-    pub fn records(&self, url: &CanonicalUrl) -> bool {
+    /// The rule to record a response for `url` under, if any.
+    pub fn records(&self, url: &CanonicalUrl) -> Option<RuleId> {
         if self.trackers.contains(url.host()) {
-            return false;
+            return None;
         }
         let n = url.normalised(&self.params);
         if self.never_intercept.iter().any(|p| p.may_match_site(&n)) {
-            return false;
+            return None;
         }
-        self.record.iter().any(|p| p.matches(&n)) && !self.exclude.iter().any(|p| p.matches(&n))
+        match self.rules.decide_normalised(&n) {
+            Decision::Archive(id) => Some(id),
+            _ => None,
+        }
     }
 }

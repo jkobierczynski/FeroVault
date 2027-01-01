@@ -52,6 +52,13 @@ impl Kept {
             .as_ref()
             .map_or(self.head.is_empty(), |s| s.is_empty())
     }
+
+    /// The body length.
+    pub fn len(&self) -> u64 {
+        self.spooled
+            .as_ref()
+            .map_or(self.head.len() as u64, |s| s.len())
+    }
 }
 
 /// What the copy ended as.
