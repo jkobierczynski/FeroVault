@@ -247,11 +247,13 @@ impl Handler {
             header_str(h, "content-type"),
             if body.is_empty() { None } else { Some(body) },
         );
+        let store = &self.shared.store;
         self.shared.index.find(
             &keys,
             header_str(h, "range"),
             is_image(url, h),
             self.shared.mode().as_of(),
+            &|id| store.is_replayable(id),
         )
     }
 
@@ -271,11 +273,17 @@ impl Handler {
                 .and_then(|u| s.config.site_rule(&u).and_then(|(_, r)| r.freeze_clock))
                 .unwrap_or(s.config.freeze_clock);
         let store = s.store.clone();
+        let page_view = is_document(&method, &headers);
         tokio::task::spawn_blocking(move || {
             let asked = Asked {
                 method: &method,
                 headers: &headers,
             };
+            // A page opened from the archive: cleanup removes the least
+            // recently viewed captures last.
+            if page_view && let Err(e) = store.note_view(entry.capture, now_ms()) {
+                tracing::warn!(error = %e, "view not noted");
+            }
             replay::from_entry(&store, &entry, tier, &asked, freeze)
         })
         .await

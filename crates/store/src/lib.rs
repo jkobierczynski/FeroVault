@@ -36,6 +36,7 @@
 //! the log, the manifests and the blob files; [`Store::rebuild_index`]
 //! does the same for an index that is damaged.
 
+pub mod cleanup;
 mod codec;
 mod files;
 mod gc;
@@ -43,6 +44,7 @@ mod hash;
 mod index;
 mod log;
 mod manifest;
+mod marks;
 mod read;
 mod rebuild;
 mod spool;
@@ -94,6 +96,10 @@ pub enum Error {
     /// The input is not acceptable.
     #[error("invalid: {0}")]
     Invalid(String),
+    /// Recording into this scope is paused: its quota is full and cleanup
+    /// found nothing more it may remove.
+    #[error("recording paused: the {0} quota is full")]
+    Paused(cleanup::Scope),
     /// Stored data is damaged or inconsistent.
     #[error("corrupt store: {0}")]
     Corrupt(String),
@@ -148,6 +154,10 @@ struct Inner {
     log: Mutex<Option<Log>>,
     rebuilt: Option<RebuildReport>,
     fail: Fail,
+    /// Scopes whose recording is paused (see [`cleanup`]).
+    paused: Mutex<Vec<cleanup::Scope>>,
+    /// Captures replay must not use: in the trash, or deleted since open.
+    hidden: std::sync::RwLock<std::collections::HashSet<CaptureId>>,
     _lock: File,
 }
 
@@ -369,7 +379,7 @@ impl Store {
         let pack = recover_packs(root, &db, &opts)?;
         remove_temp_files(&root.join("blobs"))?;
         let log = Log::open(root)?;
-        Ok(Self {
+        let store = Self {
             inner: Arc::new(Inner {
                 root: root.to_path_buf(),
                 opts,
@@ -380,9 +390,22 @@ impl Store {
                 log: Mutex::new(Some(log)),
                 rebuilt,
                 fail,
+                paused: Mutex::new(Vec::new()),
+                hidden: Default::default(),
                 _lock: lock,
             }),
-        })
+        };
+        // An index from before cleanup (schema 2) learns each capture's
+        // rule, collection and page document from its manifest.
+        store.fill_meta()?;
+        let trashed: Vec<CaptureId> = store.trashed()?.iter().map(|(c, _)| c.id).collect();
+        store
+            .inner
+            .hidden
+            .write()
+            .expect("hidden lock")
+            .extend(trashed);
+        Ok(store)
     }
 
     /// The directory the store lives in.
@@ -486,10 +509,10 @@ impl Store {
         index::capture(&db, id)?.ok_or(Error::CaptureNotFound(id))
     }
 
-    /// All captures, oldest first.
+    /// All captures outside the trash, oldest first.
     pub fn captures(&self) -> Result<Vec<CaptureInfo>> {
         let db = self.inner.db();
-        index::captures(&db)
+        index::listed(&db)
     }
 
     /// Recorded exchanges for exactly this method and URL, newest first.
@@ -542,6 +565,7 @@ impl Store {
             return Err(e);
         }
         drop(log);
+        inner.hidden.write().expect("hidden lock").insert(id);
         inner.fail.check(FailPoint::DeleteAfterLog)?;
         // Still holding the index lock: no batch can decide to reuse these
         // files while they are being removed. A file that cannot be removed
@@ -856,6 +880,13 @@ impl Batch {
 
     /// Write the manifest, make everything durable and record the capture.
     pub fn commit(mut self, manifest: &Manifest) -> Result<CaptureId> {
+        if let Some(s) = cleanup::paused_for(
+            &self.inner.paused.lock().expect("paused lock"),
+            manifest.rule.as_deref(),
+            manifest.collection.as_deref(),
+        ) {
+            return Err(Error::Paused(s));
+        }
         let bytes = manifest.to_bytes()?;
         let mh = self.put(&bytes)?;
         let inner = self.inner.clone();

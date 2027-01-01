@@ -10,6 +10,8 @@
 //! ferovault compare captures OLD NEW --store DIR [--highlight OUT.png]
 //! ferovault compare site PREFIX OLD_FROM..OLD_TO NEW_FROM..NEW_TO --store DIR
 //! ferovault compare images OLD.png NEW.png [--highlight OUT.png]
+//! ferovault cleanup preview --rules FILE --store DIR
+//! ferovault cleanup apply --rules FILE --store DIR
 //! ```
 //!
 //! `rules dry-run` lists the URLs already in the store (opened read-only
@@ -22,6 +24,12 @@
 //! `2026-01-01T00:00:00Z..2026-01-02T00:00:00Z`): added, removed and
 //! changed pages. `compare images` compares two screenshots. The store is
 //! opened by path; the server must not hold it.
+//!
+//! `cleanup preview` lists what a cleanup with the rule file's quotas and
+//! retention would remove, and why; `cleanup apply` removes exactly that,
+//! then reclaims the space.
+
+mod cleanup;
 
 use std::process::ExitCode;
 
@@ -36,7 +44,9 @@ const USAGE: &str = "usage:
   ferovault rules dry-run FILE RULE [--store DIR]
   ferovault compare captures OLD NEW --store DIR [--highlight OUT.png]
   ferovault compare site PREFIX OLD_FROM..OLD_TO NEW_FROM..NEW_TO --store DIR
-  ferovault compare images OLD.png NEW.png [--highlight OUT.png]";
+  ferovault compare images OLD.png NEW.png [--highlight OUT.png]
+  ferovault cleanup preview --rules FILE --store DIR
+  ferovault cleanup apply --rules FILE --store DIR";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -63,6 +73,8 @@ fn main() -> ExitCode {
         ["compare", "site", prefix, old, new, "--store", dir] => done(site(prefix, old, new, dir)),
         ["compare", "images", old, new] => done(images(old, new, None)),
         ["compare", "images", old, new, "--highlight", out] => done(images(old, new, Some(out))),
+        ["cleanup", "preview", "--rules", f, "--store", dir] => done(cleanup::run(f, dir, false)),
+        ["cleanup", "apply", "--rules", f, "--store", dir] => done(cleanup::run(f, dir, true)),
         [] => {
             eprintln!("{USAGE}");
             ExitCode::FAILURE

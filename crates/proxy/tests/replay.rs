@@ -176,6 +176,45 @@ async fn offline_replays_and_never_connects() {
     quiet(&w);
 }
 
+/// Opening a page from the archive notes the view (cleanup removes the
+/// least recently viewed last); a file of the page does not. A capture in
+/// the trash is not replayed.
+#[tokio::test(flavor = "multi_thread")]
+async fn page_views_are_noted_and_the_trash_is_not_replayed() {
+    let w = world(
+        &[
+            ("/page.html", Resp2::new("text/html", PAGE)),
+            ("/style.css", Resp2::new("text/css", "p{}")),
+        ],
+        |_| {},
+    )
+    .await;
+    w.record(&["/page.html", "/style.css"]).await;
+    let caps = w.s.store.captures().unwrap();
+    let id = |p: &str| caps.iter().find(|c| c.page_url.ends_with(p)).unwrap().id;
+    let (page, style) = (id("/page.html"), id("/style.css"));
+    let quiet = w.go(Mode::Offline);
+    // Control: the stylesheet, asked as a file of a page.
+    let g = w
+        .get("GET", "/style.css", &[("sec-fetch-dest", "style")], b"")
+        .await;
+    assert_eq!(g.status, 200);
+    assert_eq!(w.s.store.viewed_at(style).unwrap(), None);
+    let t0 = now_ms();
+    let g = w.get("GET", "/page.html", &doc(), b"").await;
+    assert_eq!(g.status, 200);
+    let seen = w.s.store.viewed_at(page).unwrap().expect("view noted");
+    assert!(seen >= t0 && seen <= now_ms(), "{seen}");
+    // In the trash: not archived, as far as replay knows.
+    w.s.store.trash(page, now_ms()).unwrap();
+    let g = w.get("GET", "/page.html", &doc(), b"").await;
+    assert_ne!(g.status, 200, "a trashed capture is not replayed");
+    assert_eq!(tier(&g), "miss");
+    w.s.store.restore(page).unwrap();
+    assert_eq!(w.get("GET", "/page.html", &doc(), b"").await.status, 200);
+    quiet(&w);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn normalised_tier_ignores_trackers_order_and_form_order() {
     let w = world(

@@ -248,12 +248,15 @@ impl ReplayIndex {
     /// within it the capture nearest to `as_of` (None: the newest).
     /// `range` is the request's `Range` header; `image` says whether the
     /// request asks for an image.
+    /// Captures for which `usable` says no (in the trash, deleted) are
+    /// passed over.
     pub fn find(
         &self,
         k: &RequestKeys,
         range: Option<&str>,
         image: bool,
         as_of: Option<i64>,
+        usable: &dyn Fn(CaptureId) -> bool,
     ) -> Option<(Entry, Tier)> {
         let r = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let pick = |ids: &[usize]| -> Option<Entry> {
@@ -261,6 +264,7 @@ impl ReplayIndex {
             let usable: Vec<&Entry> = ids
                 .iter()
                 .map(|i| &r.entries[*i])
+                .filter(|e| usable(e.capture))
                 .filter(|e| e.status != 206 || (range.is_some() && e.range.as_deref() == range))
                 .collect();
             // A full response answers a Range request too, so prefer one.
@@ -286,6 +290,7 @@ impl ReplayIndex {
         if image && let Some(cands) = r.images.get(&k.skeleton.0) {
             let best = cands
                 .iter()
+                .filter(|(i, _)| usable(r.entries[*i].capture))
                 .filter_map(|(i, nums)| keys::variant_score(&k.skeleton.1, nums).map(|s| (s, *i)))
                 .min_by_key(|(s, i)| (*s, std::cmp::Reverse(r.entries[*i].at)));
             if let Some((_, i)) = best {

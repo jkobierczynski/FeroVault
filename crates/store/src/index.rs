@@ -16,7 +16,7 @@ use crate::files::Location;
 use crate::log::Record;
 use crate::{CaptureId, CaptureInfo, Error, ExchangeRef, Hash, Manifest, Result, Stats};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE blobs (
@@ -72,6 +72,27 @@ CREATE TABLE log_state (
 INSERT INTO log_state (id, generation, seq) VALUES (1, 0, 0);
 ";
 
+/// Added in schema 3 (cleanup, step 2h): what cleanup needs to know of a
+/// capture without reading its manifest (`meta` = 1 once filled in), and
+/// pins, trash and last views. Pins, trash and views are kept in the index
+/// only: an index rebuild forgets them.
+const SCHEMA_3: &str = "
+ALTER TABLE captures ADD COLUMN rule TEXT;
+ALTER TABLE captures ADD COLUMN collection TEXT;
+ALTER TABLE captures ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE captures ADD COLUMN doc BLOB;
+ALTER TABLE captures ADD COLUMN meta INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE marks (
+    capture    INTEGER PRIMARY KEY,
+    pinned     INTEGER NOT NULL DEFAULT 0,
+    trashed_at INTEGER,
+    viewed_at  INTEGER
+);
+CREATE TABLE page_pins (
+    page_url TEXT PRIMARY KEY
+);
+";
+
 pub(crate) fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
     // WAL with full sync: a committed transaction survives a power cut.
@@ -80,13 +101,18 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     db.busy_timeout(std::time::Duration::from_secs(10))?;
     let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match v {
-        0 | 1 => {
+        0..=2 => {
             let tx = db.unchecked_transaction()?;
             if v == 0 {
                 tx.execute_batch(SCHEMA)?;
             }
-            // From 1: generation 0 has no log yet, so open writes one.
-            tx.execute_batch(SCHEMA_2)?;
+            if v <= 1 {
+                // From 1: generation 0 has no log yet, so open writes one.
+                tx.execute_batch(SCHEMA_2)?;
+            }
+            // From 2: the new columns are filled in from the manifests when
+            // the store opens (`meta` = 0 until then).
+            tx.execute_batch(SCHEMA_3)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -196,8 +222,19 @@ pub(crate) fn insert_capture(
     uses: &[Hash],
 ) -> Result<CaptureId> {
     tx.execute(
-        "INSERT INTO captures (id, manifest, page_url, captured_at) VALUES (?1, ?2, ?3, ?4)",
-        params![id, manifest_hash.as_bytes(), m.page_url, m.captured_at],
+        "INSERT INTO captures
+             (id, manifest, page_url, captured_at, rule, collection, failed, doc, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+        params![
+            id,
+            manifest_hash.as_bytes(),
+            m.page_url,
+            m.captured_at,
+            m.rule,
+            m.collection,
+            m.failed.is_some(),
+            document_body(m).map(|h| h.as_bytes().to_vec())
+        ],
     )?;
     let id = tx.last_insert_rowid();
     {
@@ -226,6 +263,40 @@ pub(crate) fn insert_capture(
     Ok(id)
 }
 
+/// The body of the page's own document: the first exchange for the page
+/// URL. Two captures with the same one are unchanged duplicates.
+pub(crate) fn document_body(m: &Manifest) -> Option<Hash> {
+    m.exchanges
+        .iter()
+        .find(|e| e.url == m.page_url)
+        .and_then(|e| e.response_body)
+}
+
+/// Fill in the schema-3 columns of a capture indexed before them.
+pub(crate) fn set_meta(db: &Connection, id: CaptureId, m: &Manifest) -> Result<()> {
+    db.execute(
+        "UPDATE captures SET rule = ?2, collection = ?3, failed = ?4, doc = ?5, meta = 1
+         WHERE id = ?1",
+        params![
+            id,
+            m.rule,
+            m.collection,
+            m.failed.is_some(),
+            document_body(m).map(|h| h.as_bytes().to_vec())
+        ],
+    )?;
+    Ok(())
+}
+
+/// Captures whose schema-3 columns are not filled in yet.
+pub(crate) fn without_meta(db: &Connection) -> Result<Vec<CaptureInfo>> {
+    let mut st = db.prepare(
+        "SELECT id, manifest, page_url, captured_at FROM captures WHERE meta = 0 ORDER BY id",
+    )?;
+    let rows = st.query_map([], capture_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn capture_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CaptureInfo> {
     Ok(CaptureInfo {
         id: r.get(0)?,
@@ -245,6 +316,18 @@ pub(crate) fn capture(db: &Connection, id: CaptureId) -> Result<Option<CaptureIn
         .optional()?)
 }
 
+/// Captures not in the trash, oldest first.
+pub(crate) fn listed(db: &Connection) -> Result<Vec<CaptureInfo>> {
+    let mut st = db.prepare(
+        "SELECT id, manifest, page_url, captured_at FROM captures
+         WHERE id NOT IN (SELECT capture FROM marks WHERE trashed_at IS NOT NULL)
+         ORDER BY id",
+    )?;
+    let rows = st.query_map([], capture_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Every capture, in the trash or not.
 pub(crate) fn captures(db: &Connection) -> Result<Vec<CaptureInfo>> {
     let mut st =
         db.prepare("SELECT id, manifest, page_url, captured_at FROM captures ORDER BY id")?;
@@ -272,6 +355,7 @@ pub(crate) fn delete_capture(tx: &Transaction<'_>, id: CaptureId) -> Result<()> 
     tx.execute("DELETE FROM exchanges WHERE capture = ?1", [id])?;
     tx.execute("DELETE FROM refs WHERE capture = ?1", [id])?;
     tx.execute("DELETE FROM captures WHERE id = ?1", [id])?;
+    tx.execute("DELETE FROM marks WHERE capture = ?1", [id])?;
     Ok(())
 }
 
@@ -315,6 +399,7 @@ pub(crate) fn find(db: &Connection, method: &str, url: &str) -> Result<Vec<Excha
                 c.captured_at
          FROM exchanges e JOIN captures c ON c.id = e.capture
          WHERE e.url = ?1 AND e.method = ?2
+           AND e.capture NOT IN (SELECT capture FROM marks WHERE trashed_at IS NOT NULL)
          ORDER BY c.captured_at DESC, e.capture DESC, e.seq",
     )?;
     let rows = st.query_map(params![url, method], |r| {

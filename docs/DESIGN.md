@@ -371,6 +371,18 @@ Cleanup removes failed captures first, then unchanged duplicates, then captures 
 
 Manual deletions go to a trash area for 7 days by default. Trash counts towards the quota and can be emptied at once.
 
+How a cleanup run works:
+
+- **Preview first.** A cleanup is worked out as a plan: each capture that goes, why, for which quota, and the bytes it frees. Applying the plan removes exactly those captures, in that order. `ferovault cleanup preview` shows the plan; `ferovault cleanup apply` carries it out and then reclaims the space.
+- **Order.** First the trash older than 7 days. Then retention, on every run. Then each quota at 95% or more is cleaned until it is below 80%. Rules go first, then collections, then the server.
+- **Quota order.** The trash first, then failed captures, then unchanged duplicates, then the least recently viewed. An unchanged duplicate has the same page document as the capture before it. A capture never viewed counts as viewed when it was taken. Whether a quota is cleaned depends on its use before the run. A quota at 95% is cleaned to below 80%, even when cleaning a narrower quota already brought it down some.
+- **Never removed for a quota.** Pinned captures, captures of pinned pages, and each page's first and latest capture. Retention follows its setting exactly, but never removes a pinned capture.
+- **Retention.** The rule's `[rule.retain]` decides, unless its `keep` is `"all"` (the default); then the collection's `retain` decides. `changed-only` keeps a capture whose page document differs from the one before. `thinning` keeps the oldest capture of each period (the periods are fixed in time), so a kept capture stays kept as it ages.
+- **Space.** A quota counts the stored bytes of every blob its captures need, each blob once, including the trash. A removal frees the blobs no other capture needs.
+- **Full.** A quota still at 95% after a run is full: only pinned, first and latest captures are left. Its recording pauses until a later run finds room. The recorder then refuses new captures in that rule, collection or the whole server.
+- **Trash and replay.** Replay does not use a capture in the trash, or one that was deleted. Opening a page from the archive notes the view.
+- **Where the marks live.** Pins, the trash and the last views are kept in the index. An index rebuild forgets them: the trash comes back as normal captures, and pins are lost. Whether they should also go into the capture log is an open decision.
+
 ## Native admin console
 
 The console is a native Rust desktop program built with egui, with no embedded browser. One codebase gives the same interface on Windows, Linux and macOS. It has a menu bar, a tree of servers on the left and one working area. The names and figures below are examples.
