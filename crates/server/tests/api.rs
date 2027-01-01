@@ -15,12 +15,21 @@ use ferovault_store::{Exchange, Manifest, Store};
 
 const EXE: &str = env!("CARGO_BIN_EXE_ferovault-server");
 
+/// A free port outside the ephemeral ranges (Linux 32768-60999, macOS and
+/// Windows 49152-65535), each handed out once per run. The config needs
+/// the number in advance, and a port-0 port that was free a moment ago
+/// can be handed to another test's port-0 socket in between.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = (std::process::id() % 500) as u16 * 20;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let p = 20_000 + (start + n) % 10_000;
+        if TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
 }
 
 struct World {

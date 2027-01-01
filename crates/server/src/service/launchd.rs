@@ -177,7 +177,8 @@ mod tests {
             "<string>/usr/local/bin/ferovault-server</string>\n    <string>run</string>"
         ));
         assert!(p.contains("<string>/Library/Application Support/FeroVault/a&amp;b.toml</string>"));
-        assert!(p.contains("FeroVault/data/server.log</string>"));
+        // data_dir joined with server.log (a backslash on Windows).
+        assert!(p.contains("FeroVault/data") && p.contains("server.log</string>"));
         assert!(p.contains("<key>SuccessfulExit</key><false/>"));
     }
 }
