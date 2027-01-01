@@ -8,9 +8,10 @@
 //!   after an interval that halves when a run found changes and doubles
 //!   when it found none, between `interval_min` and `interval_max`.
 //! - When each plan runs next is kept in SQLite. After a restart a plan
-//!   whose time passed while the server was down runs once, at once (not
-//!   once per missed time). A run that was still going when the server
-//!   stopped also runs again at once; the crawl job resumes where it was.
+//!   whose time passed while the server was down, more than [`GRACE`] ago,
+//!   skips that run and waits for its next time; the skipped run is in the
+//!   history. A run that was still going when the server stopped runs
+//!   again at once; the crawl job resumes where it was.
 //! - Runs happen one at a time. A run that takes longer than the schedule's
 //!   period does not pile up: the next time is counted from its end.
 //! - Changing a plan's schedule in the rules starts it afresh.
@@ -28,6 +29,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::watch;
 
 use crate::cron::Cron;
+
+/// A run missed by at most this much while the server was down still
+/// runs at start (a restart at the scheduled minute); longer ago, it is
+/// skipped.
+pub const GRACE: Duration = Duration::from_secs(300);
 
 /// A boxed future, for the traits below.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -169,6 +175,8 @@ pub struct Run {
     pub ended: Option<Timestamp>,
     /// Whether it found changes.
     pub changed: Option<bool>,
+    /// It did not run: it was due while the server was down.
+    pub skipped: bool,
 }
 
 /// A plan's state.
@@ -248,18 +256,47 @@ impl Scheduler {
             }
         }
         for p in &plans {
-            let spec: Option<String> = conn
-                .query_row("SELECT spec FROM schedule WHERE key = ?1", [&p.key], |r| {
-                    r.get(0)
-                })
+            let known: Option<(String, i64, Option<i64>, bool)> = conn
+                .query_row(
+                    "SELECT spec, next_ms, interval_ms, running FROM schedule WHERE key = ?1",
+                    [&p.key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
                 .optional()?;
-            if spec.as_deref() == Some(p.spec.as_str()) {
-                // Interrupted last time: run again now.
-                conn.execute(
-                    "UPDATE schedule SET next_ms = min(next_ms, ?2), running = 0
-                     WHERE key = ?1 AND running = 1",
-                    params![p.key, now.as_millisecond()],
-                )?;
+            if let Some((spec, next_ms, interval_ms, running)) = known
+                && spec == p.spec
+            {
+                let grace = GRACE.as_millis() as i64;
+                if running {
+                    // Interrupted last time: run again now.
+                    conn.execute(
+                        "UPDATE schedule SET next_ms = min(next_ms, ?2), running = 0 WHERE key = ?1",
+                        params![p.key, now.as_millisecond()],
+                    )?;
+                } else if next_ms + grace < now.as_millisecond() {
+                    // Missed while the server was down: skip to the next time.
+                    let next = match &p.when {
+                        When::Cron(c) => c.next_after(now, &tz).unwrap_or(Timestamp::MAX),
+                        When::Adaptive { min, .. } => {
+                            let i = interval_ms.map_or(*min, |ms| Duration::from_millis(ms as u64));
+                            now.checked_add(
+                                jiff::SignedDuration::try_from(i)
+                                    .unwrap_or(jiff::SignedDuration::MAX),
+                            )
+                            .unwrap_or(Timestamp::MAX)
+                        }
+                    };
+                    tracing::info!(plan = %p.key, due = %ts(next_ms), next = %next, "run missed while down: skipped");
+                    conn.execute(
+                        "INSERT INTO schedule_run (key, due_ms, start_ms, end_ms, note)
+                         VALUES (?1, ?2, ?3, ?3, 'skipped')",
+                        params![p.key, next_ms, now.as_millisecond()],
+                    )?;
+                    conn.execute(
+                        "UPDATE schedule SET next_ms = ?2 WHERE key = ?1",
+                        params![p.key, next.as_millisecond()],
+                    )?;
+                }
                 continue;
             }
             let (next, interval) = match &p.when {
@@ -313,7 +350,8 @@ impl Scheduler {
     pub fn history(&self) -> Result<Vec<Run>> {
         let db = self.db();
         let mut st = db.prepare(
-            "SELECT key, due_ms, start_ms, end_ms, changed FROM schedule_run ORDER BY id",
+            "SELECT key, due_ms, start_ms, end_ms, changed, note IS 'skipped'
+             FROM schedule_run ORDER BY id",
         )?;
         st.query_map([], |r| {
             Ok(Run {
@@ -322,6 +360,7 @@ impl Scheduler {
                 started: ts(r.get(2)?),
                 ended: r.get::<_, Option<i64>>(3)?.map(ts),
                 changed: r.get::<_, Option<bool>>(4)?,
+                skipped: r.get(5)?,
             })
         })?
         .collect()

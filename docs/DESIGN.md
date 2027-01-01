@@ -268,7 +268,7 @@ How the scheduler works:
 
 - A rule with `schedule` in `[rule.crawl]` is run by the scheduler. A cron schedule (`"0 3 * * *"`, `"@daily"`) runs in the server's time zone. A time skipped when the clock goes forward runs at the same clock time after the change; a time that happens twice when the clock goes back runs once.
 - `schedule = "adaptive"` runs again after an interval that halves when a run found changes and doubles when it found none, between `interval_min` (default 1 hour) and `interval_max` (default 7 days). A new adaptive rule runs at once, at the shortest interval. A run counts as changed when any page is new or changed by the comparison steps below, and as unchanged when every compared page is unchanged.
-- When each rule runs next is kept in a SQLite file. After a restart, a rule whose time passed while the server was down runs once, at once: not once per missed time. A run that was going when the server stopped runs again at once, and its crawl job continues where it was.
+- When each rule runs next is kept in a SQLite file. After a restart, a run whose time passed while the server was down is skipped, and the rule waits for its next time: the next cron time, or one interval after the start for an adaptive schedule. The skipped run is in the history. A run missed by at most 5 minutes still runs, so a restart at the scheduled minute does not lose it. A run that was going when the server stopped runs again at once, and its crawl job continues where it was.
 - Runs happen one at a time. The next time is counted from the end of a run, so a run that takes longer than its period does not pile up.
 - Changing a rule's schedule starts it afresh; removing it removes its state.
 
