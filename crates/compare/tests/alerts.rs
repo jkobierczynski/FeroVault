@@ -367,8 +367,20 @@ async fn syslog_over_tcp_is_framed_and_long_text_is_cut() {
     assert_eq!((a.len(), b.len()), (1, 1));
     // daemon = 3: 3 * 8 + 5.
     assert!(rfc5424(&a[0]).0.starts_with("<29>1 "));
-    assert!(b[0].len() <= 2048 && b[0].len() > 2040, "{}", b[0].len());
-    assert!(rfc5424(&b[0]).1.ends_with("wörd") || rfc5424(&b[0]).1.ends_with("w"));
+    assert!(b[0].len() <= 2048, "{}", b[0].len());
+    // Cut at the last whole character that fits: a prefix of the full
+    // text, and one character more would not fit.
+    let (head, text) = rfc5424(&b[0]);
+    let full = format!(
+        "{} https://fv.lan:8443/changes/1: + {}",
+        long.title(),
+        "wörd ".repeat(1000).trim_end()
+    );
+    assert!(full.starts_with(&text), "{text}");
+    let next = full[text.len()..].chars().next().unwrap();
+    let used = head.len() + '\u{FEFF}'.len_utf8() + text.len();
+    assert_eq!(used, b[0].len());
+    assert!(used + next.len_utf8() > 2048, "{used} + {next:?}");
 }
 
 #[cfg(unix)]
