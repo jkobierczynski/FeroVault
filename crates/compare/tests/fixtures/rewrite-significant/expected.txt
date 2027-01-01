@@ -1,0 +1,7 @@
+changed 71.4% (10 of 14 words), significant
+@ -
+- old
++ new
+@ -
+- text says nothing.
++ lists CVE-2026-0001 and a fix.

@@ -72,6 +72,38 @@ pub struct Progress {
     pub finished: bool,
 }
 
+/// What the last run saw of a page, for comparison.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageState {
+    /// SHA-256 of the body (the rendered DOM for Chromium pages).
+    pub hash: Vec<u8>,
+    /// Its `ETag`.
+    pub etag: Option<String>,
+    /// Its `Last-Modified`.
+    pub last_modified: Option<String>,
+    /// Its readable text ([`ferovault_compare::Text`] as JSON).
+    pub text: Option<String>,
+    /// Its links, followed again when the server answers 304.
+    pub links: Vec<String>,
+    /// Its noise streaks ([`ferovault_compare::Noise`] as JSON).
+    pub noise: Option<String>,
+}
+
+/// A change found by comparison.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangeRecord {
+    /// The page.
+    pub url: String,
+    /// When (ms since the epoch).
+    pub at_ms: i64,
+    /// Share of words changed (0 to 1; 1 for non-text files).
+    pub ratio: f64,
+    /// At or above the rule's `alert_at`.
+    pub significant: bool,
+    /// The difference, as the comparison displays it.
+    pub diff: String,
+}
+
 /// What comes next.
 #[derive(Debug)]
 pub enum Next {
@@ -118,11 +150,33 @@ CREATE TABLE IF NOT EXISTS item (
     UNIQUE (job, key)
 );
 CREATE INDEX IF NOT EXISTS item_pending ON item (job, state, depth, kind, id);
-CREATE TABLE IF NOT EXISTS page_hash (
+CREATE TABLE IF NOT EXISTS page_state (
     rule TEXT NOT NULL,
     key TEXT NOT NULL,
     hash BLOB NOT NULL,
+    etag TEXT,
+    last_modified TEXT,
+    text TEXT,
+    links TEXT,
+    noise TEXT,
     PRIMARY KEY (rule, key)
+);
+CREATE TABLE IF NOT EXISTS change (
+    id INTEGER PRIMARY KEY,
+    job INTEGER NOT NULL,
+    rule TEXT NOT NULL,
+    url TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    ratio REAL NOT NULL,
+    significant INTEGER NOT NULL,
+    diff TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS suggestion (
+    rule TEXT NOT NULL,
+    url TEXT NOT NULL,
+    region TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (rule, url, region)
 );
 CREATE TABLE IF NOT EXISTS host (
     job INTEGER NOT NULL,
@@ -318,26 +372,95 @@ impl Queue {
         Ok(())
     }
 
-    /// Record a page's body hash for a rule. True if it is new or differs
-    /// from the last run's.
-    pub fn page_changed(&self, rule: &str, key: &str, hash: &[u8]) -> Result<bool> {
-        let db = self.db();
-        let old: Option<Vec<u8>> = db
+    /// What the last run saw of a page.
+    pub fn page_state(&self, rule: &str, key: &str) -> Result<Option<PageState>> {
+        self.db()
             .query_row(
-                "SELECT hash FROM page_hash WHERE rule = ?1 AND key = ?2",
+                "SELECT hash, etag, last_modified, text, links, noise FROM page_state
+                 WHERE rule = ?1 AND key = ?2",
                 params![rule, key],
-                |r| r.get(0),
+                |r| {
+                    Ok(PageState {
+                        hash: r.get(0)?,
+                        etag: r.get(1)?,
+                        last_modified: r.get(2)?,
+                        text: r.get(3)?,
+                        links: r
+                            .get::<_, Option<String>>(4)?
+                            .and_then(|j| serde_json::from_str(&j).ok())
+                            .unwrap_or_default(),
+                        noise: r.get(5)?,
+                    })
+                },
             )
-            .optional()?;
-        if old.as_deref() == Some(hash) {
-            return Ok(false);
-        }
-        db.execute(
-            "INSERT INTO page_hash (rule, key, hash) VALUES (?1, ?2, ?3)
-             ON CONFLICT (rule, key) DO UPDATE SET hash = ?3",
-            params![rule, key, hash],
+            .optional()
+    }
+
+    /// Keep what this run saw of a page.
+    pub fn set_page_state(&self, rule: &str, key: &str, s: &PageState) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO page_state (rule, key, hash, etag, last_modified, text, links, noise)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (rule, key) DO UPDATE SET hash = ?3, etag = ?4, last_modified = ?5,
+                 text = ?6, links = ?7, noise = ?8",
+            params![
+                rule,
+                key,
+                s.hash,
+                s.etag,
+                s.last_modified,
+                s.text,
+                serde_json::to_string(&s.links).expect("strings"),
+                s.noise
+            ],
         )?;
-        Ok(true)
+        Ok(())
+    }
+
+    /// Record a change found by comparison.
+    pub fn add_change(&self, job: JobId, rule: &str, c: &ChangeRecord) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO change (job, rule, url, at_ms, ratio, significant, diff)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![job.0, rule, c.url, c.at_ms, c.ratio, c.significant, c.diff],
+        )?;
+        Ok(())
+    }
+
+    /// Changes found in a job.
+    pub fn changes(&self, job: JobId) -> Result<Vec<ChangeRecord>> {
+        let db = self.db();
+        let mut st = db.prepare(
+            "SELECT url, at_ms, ratio, significant, diff FROM change WHERE job = ?1 ORDER BY id",
+        )?;
+        st.query_map([job.0], |r| {
+            Ok(ChangeRecord {
+                url: r.get(0)?,
+                at_ms: r.get(1)?,
+                ratio: r.get(2)?,
+                significant: r.get(3)?,
+                diff: r.get(4)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Record a suggestion to ignore a region of a page.
+    pub fn add_suggestion(&self, rule: &str, url: &str, region: &str, at_ms: i64) -> Result<()> {
+        self.db().execute(
+            "INSERT OR REPLACE INTO suggestion (rule, url, region, at_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![rule, url, region, at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Suggestions for a rule: (url, region).
+    pub fn suggestions(&self, rule: &str) -> Result<Vec<(String, String)>> {
+        let db = self.db();
+        let mut st =
+            db.prepare("SELECT url, region FROM suggestion WHERE rule = ?1 ORDER BY url, region")?;
+        st.query_map([rule], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
     }
 
     /// Counts for a job.

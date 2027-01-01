@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 aws-lc-rs = "1"
 bytes = "1"
+ferovault-compare = { path = "../compare" }
 ferovault-proxy = { path = "../proxy" }
 ferovault-rules = { path = "../rules" }
 ferovault-urlnorm = { path = "../urlnorm" }

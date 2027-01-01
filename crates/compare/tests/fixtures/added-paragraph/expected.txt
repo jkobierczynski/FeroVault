@@ -1,0 +1,4 @@
+changed 50.0% (4 of 8 words)
+@ p.news
++ Release two is out.
+regions: p.news

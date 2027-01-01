@@ -454,8 +454,9 @@ impl HttpHandler for Handler {
             return res;
         };
         // The crawler backs off and asks again; its 429 and 503 answers
-        // are not pages.
-        if p.crawler && matches!(res.status().as_u16(), 429 | 503) {
+        // are not pages. Its 304 answers mean "unchanged since the last
+        // capture": there is nothing new to keep.
+        if p.crawler && matches!(res.status().as_u16(), 304 | 429 | 503) {
             return res;
         }
         let cfg = &self.shared.config;

@@ -1,0 +1,5 @@
+changed 20.0% (2 of 10 words)
+@ time
+- 10:00
++ 11:30
+regions: time

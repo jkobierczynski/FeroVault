@@ -237,7 +237,7 @@ quota = "10GB"
 
 **Dry run.** Every rule can be tested before it is saved. The result lists matching URLs already seen, the rule that decided each one, and an estimated size based on a small sample crawl. The sample starts at the rule's `crawl.start` URLs, follows links the rule would archive up to its depth, and multiplies the bytes kept per page by `max_pages`. `ferovault rules dry-run` runs it against a store. The sample pages are fetched through the proxy, marked so that they are not archived, with robots.txt and the rate obeyed; the command line gets the sample once it can reach a running server.
 
-**Rule file.** Besides `[[rule]]`, a file has `never_archive`, a server `quota`, and `[[collection]]` entries with their own `quota` and `retain`. Unknown keys are refused, so a typo is an error, and all problems are listed at once. Sizes use KB, MB and GB (powers of 1000) or KiB, MiB and GiB (powers of 1024). Retention is `keep = "all"`, `"changed-only"`, `"last"` (with `last = N`) or `"thinning"` (with steps, or the default above). `[rule.crawl]` also has `robots` (default true), `private_network` (default false), `consent_cookie`, `consent_click`, and `interval_min` and `interval_max` for `schedule = "adaptive"`. The `crawl`, `compare` and `retain` settings are checked when the file is loaded and used by their own steps.
+**Rule file.** Besides `[[rule]]`, a file has `never_archive`, a server `quota`, and `[[collection]]` entries with their own `quota` and `retain`. Unknown keys are refused, so a typo is an error, and all problems are listed at once. Sizes use KB, MB and GB (powers of 1000) or KiB, MiB and GiB (powers of 1024). Retention is `keep = "all"`, `"changed-only"`, `"last"` (with `last = N`) or `"thinning"` (with steps, or the default above). `[rule.crawl]` also has `robots` (default true), `private_network` (default false), `consent_cookie`, `consent_click`, and `interval_min` and `interval_max` for `schedule = "adaptive"`. `[rule.compare]` has `ignore`, `alert_at` and `conditional` (default true). The `crawl`, `compare` and `retain` settings are checked when the file is loaded and used by their own steps.
 
 ## Comparison
 
@@ -251,6 +251,15 @@ Comparison runs from cheap to expensive and stops as soon as the answer is “no
 
 Steps 4 and 5 run when you open a comparison or when a rule asks for them.
 
+How steps 1 to 3 work in a crawl:
+
+- For each page the crawler keeps what the last run of the rule saw: the body hash, `ETag` and `Last-Modified`, the readable text and the links.
+- **Step 1.** The next run sends `If-None-Match` and `If-Modified-Since`. A 304 answer is not downloaded and not archived again, and the page's links from last time are followed. `conditional = false` in `[rule.compare]` turns this off, so every run downloads and archives the page.
+- **Step 2.** The SHA-256 of the body. For pages loaded in Chromium it is the rendered page, not the empty shell the server sent.
+- **Step 3.** The readable text is the words of the page without scripts, styles, the head and the `ignore` selectors. Each word belongs to a region: the nearest element with an id (`#stock`), else with a class (`div.ad`), else a `time` element. The texts are compared word by word. A change is the share of words removed and added among all words of both versions, and it is significant at `alert_at` or above. Files that are not HTML count as changed when their hash differs.
+- Each change is recorded with its difference, for example `- Sold out` and `+ In stock` in region `#stock`.
+- **Noise.** When the same region changes in three checks in a row, FeroVault suggests ignoring it. An unchanged check resets the count.
+
 **On demand.** Pick any two captures, or a capture and the live page, from the extension, the console or the command line. Whole sites can be compared too, giving a list of pages added, removed and changed.
 
 **On a timer.** Each watched page or rule has a fixed schedule or an adaptive one. An adaptive schedule checks more often when a page changes often, and less often when it does not, between limits you set.
@@ -258,7 +267,7 @@ Steps 4 and 5 run when you open a comparison or when a rule asks for them.
 How the scheduler works:
 
 - A rule with `schedule` in `[rule.crawl]` is run by the scheduler. A cron schedule (`"0 3 * * *"`, `"@daily"`) runs in the server's time zone. A time skipped when the clock goes forward runs at the same clock time after the change; a time that happens twice when the clock goes back runs once.
-- `schedule = "adaptive"` runs again after an interval that halves when a run found changes and doubles when it found none, between `interval_min` (default 1 hour) and `interval_max` (default 7 days). A new adaptive rule runs at once, at the shortest interval. Until the comparison steps exist, a run counts as changed when the body of any page differs from the last run's (a hash per page); pages loaded only in Chromium are not counted.
+- `schedule = "adaptive"` runs again after an interval that halves when a run found changes and doubles when it found none, between `interval_min` (default 1 hour) and `interval_max` (default 7 days). A new adaptive rule runs at once, at the shortest interval. A run counts as changed when any page is new or changed by the comparison steps below, and as unchanged when every compared page is unchanged.
 - When each rule runs next is kept in a SQLite file. After a restart, a rule whose time passed while the server was down runs once, at once: not once per missed time. A run that was going when the server stopped runs again at once, and its crawl job continues where it was.
 - Runs happen one at a time. The next time is counted from the end of a run, so a run that takes longer than its period does not pile up.
 - Changing a rule's schedule starts it afresh; removing it removes its state.
