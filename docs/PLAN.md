@@ -115,6 +115,8 @@ Exit test from the design: a marked page opens with the network off.
 
 Exit test: scheduled crawls run and the disk reserve holds.
 
+Order (decision after 2h): steps 1h, 1i and 1j of phase 1 (server and admin API, pairing and roles, client and CLI) come before 2i, because the console needs the admin API. Each is its own PR.
+
 | Step | Size | Work | Done when |
 | --- | --- | --- | --- |
 | 2a | M | `rules`: TOML schema from the design, precedence, criteria, retention, quota, per-site replay settings (matching rules, clock freezing), dry run with sample crawl | Dry run lists matches and the deciding rule |
@@ -128,6 +130,7 @@ Exit test: scheduled crawls run and the disk reserve holds.
 | 2f | M | `compare` steps 4 and 5 (structure, visual with highlighted areas), whole-site comparison | Visual diff on fixed-size screenshots |
 | 2g | S | Alerts: console, email, webhook, syslog, RSS | Each sink has an integration test |
 | 2h | M | Quotas (80% warning, 95% cleanup), retention including thinning, pins, trash, cleanup order from the design | Cleanup preview equals what is actually removed |
+| 2h1 | S | Pins and the trash also in the capture log (new record kinds, log version 2; a version-1 log is rewritten on open), so an index rebuild keeps them (decision after 2h) | A rebuilt index has the same pins and trash; crash at every step keeps them |
 | 2i | L | `console`: server tree, Disk space, Captures, Rules, Jobs, Changes, Devices, Audit log; paged lists; previews as images or plain text only | Works against a server with 1 million synthetic captures over a slow link |
 | 2j | M | Full-text search (tantivy, PDF text) and dead-link rescue | Search finds PDF text; a removed site opens from the archive in fallback mode |
 | 2k | S | Instant-save rolling buffer, bookmark import | Bookmark file from Chrome and Firefox imported |

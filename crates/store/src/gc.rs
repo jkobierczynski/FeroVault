@@ -203,7 +203,9 @@ impl Store {
         // 4. The capture log.
         let st = index::log_state(&db)?;
         let live = index::live(&db)?;
-        let dead_records = st.seq.saturating_sub(live.len() as u64);
+        let m = index::marks(&db)?.of_live(&live);
+        let kept = live.len() + m.pinned.len() + m.trashed.len() + m.page_pins.len();
+        let dead_records = st.seq.saturating_sub(kept as u64);
         if dead_records > 0 && dead_records >= opts.log_min_dead {
             let mut log = inner.log.lock().expect("log lock");
             if log.is_none() {
@@ -213,7 +215,14 @@ impl Store {
             // open one. Until the new one is open, changes are refused.
             *log = None;
             let generation = st.generation + 1;
-            let seq = log::rewrite(&inner.root, generation, &live, index::max_id(&db)?, fail)?;
+            let seq = log::rewrite(
+                &inner.root,
+                generation,
+                &live,
+                &index::marks(&db)?,
+                index::max_id(&db)?,
+                fail,
+            )?;
             index::set_log_state(
                 &db,
                 index::LogState {

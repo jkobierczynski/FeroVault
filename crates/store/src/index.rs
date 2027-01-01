@@ -498,6 +498,79 @@ pub(crate) fn live(db: &Connection) -> Result<BTreeMap<CaptureId, Hash>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Pins and the trash as the index has them, in the log's terms.
+pub(crate) fn marks(db: &Connection) -> Result<crate::log::Marks> {
+    let mut m = crate::log::Marks::default();
+    let mut st = db.prepare(
+        "SELECT capture, pinned, trashed_at FROM marks
+         WHERE capture IN (SELECT id FROM captures)",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, bool>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, pinned, trashed) = row?;
+        if pinned {
+            m.pinned.insert(id);
+        }
+        if let Some(t) = trashed {
+            m.trashed.insert(id, t);
+        }
+    }
+    let mut st = db.prepare("SELECT page_url FROM page_pins")?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+    for u in rows {
+        m.page_pins.insert(crate::log::page_key(&u?));
+    }
+    Ok(m)
+}
+
+/// Set pins and the trash from the log (index rebuild). A page pin whose
+/// page has no capture left cannot be turned back into a URL and is
+/// dropped; the count is returned.
+pub(crate) fn restore_marks(tx: &Transaction<'_>, m: &crate::log::Marks) -> Result<u64> {
+    for id in &m.pinned {
+        tx.execute(
+            "INSERT INTO marks (capture, pinned) VALUES (?1, 1)
+             ON CONFLICT (capture) DO UPDATE SET pinned = 1",
+            [id],
+        )?;
+    }
+    for (id, at) in &m.trashed {
+        tx.execute(
+            "INSERT INTO marks (capture, trashed_at) VALUES (?1, ?2)
+             ON CONFLICT (capture) DO UPDATE SET trashed_at = ?2",
+            params![id, at],
+        )?;
+    }
+    let mut urls: std::collections::HashMap<Hash, String> = std::collections::HashMap::new();
+    {
+        let mut st = tx.prepare("SELECT DISTINCT page_url FROM captures")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        for u in rows {
+            let u = u?;
+            urls.insert(crate::log::page_key(&u), u);
+        }
+    }
+    let mut lost = 0;
+    for k in &m.page_pins {
+        match urls.get(k) {
+            Some(u) => {
+                tx.execute(
+                    "INSERT OR IGNORE INTO page_pins (page_url) VALUES (?1)",
+                    [u],
+                )?;
+            }
+            None => lost += 1,
+        }
+    }
+    Ok(lost)
+}
+
 /// Make sure SQLite never hands out an id at or below `max`.
 pub(crate) fn reserve_ids(tx: &Transaction<'_>, max: CaptureId) -> Result<()> {
     if max <= 0 {
@@ -620,6 +693,12 @@ pub(crate) fn logical_dump(db: &Connection) -> Result<Vec<String>> {
         "SELECT 'blob', hex(hash), stored_len, raw_len, codec, refcount, pack IS NULL
          FROM blobs WHERE refcount > 0 ORDER BY hash",
         "SELECT 'next id', seq FROM sqlite_sequence WHERE name = 'captures'",
+        // Pins and the trash (not views: those are not logged).
+        "SELECT 'mark', capture, pinned, trashed_at FROM marks
+         WHERE pinned != 0 OR trashed_at IS NOT NULL ORDER BY capture",
+        // Page pins that a rebuild can name: those with a capture.
+        "SELECT 'page pin', page_url FROM page_pins
+         WHERE page_url IN (SELECT page_url FROM captures) ORDER BY page_url",
     ];
     for q in queries {
         let mut st = db.prepare(q)?;

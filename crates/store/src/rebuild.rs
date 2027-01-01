@@ -29,6 +29,9 @@ pub struct RebuildReport {
     /// manifest is lost is left out; a capture missing a body is kept, and
     /// [`crate::Store::check`] reports it.
     pub problems: Vec<String>,
+    /// Page pins whose page has no capture left: the log only holds a hash
+    /// of the URL, so they cannot be restored.
+    pub page_pins_dropped: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -157,6 +160,7 @@ pub(crate) fn rebuild(root: &Path) -> Result<RebuildReport> {
         index::pack_committed(&tx, id, end)?;
     }
     index::reserve_ids(&tx, replay.max_id)?;
+    report.page_pins_dropped = index::restore_marks(&tx, &replay.marks)?;
     index::set_log_state(
         &tx,
         index::LogState {
