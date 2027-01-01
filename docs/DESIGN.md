@@ -173,6 +173,16 @@ The crawler proves it is the crawler with a token the proxy makes at every start
 
 The Chromium engine records at a device pixel ratio of 2, so that the larger image variants are stored as well. Every crawl is a first visit, so each site can store a consent cookie or a step that dismisses its consent dialog. Without one, the archived pages show that dialog.
 
+How the Chromium engine works:
+
+- Chromium is optional. The crawler is given its path (`Crawler::with_chromium`); without it, `engine = "auto"` stays on HTTP and `engine = "chromium"` pages fail with a note.
+- In automatic mode a page counts as needing scripts when it has under 256 characters of visible text and at least one script. It is then loaded again in Chromium right after the HTTP fetch. Both loads land in the same capture, and the rendered load is its page. Pages with text stay on HTTP.
+- A page is loaded in a new tab at 1280 x 800 CSS pixels and a device pixel ratio of 2. The engine waits for the load event and then for the network to be idle (no request for 0.5 seconds; event streams do not count). It then scrolls to the end in steps, waiting for idle after each, so lazy content is loaded and recorded. A page may take 45 seconds at most.
+- Links are read from the rendered page, so links that only scripts make are crawled too. Chromium fetches the page's files itself; the HTTP engine's file list is not used.
+- `consent_cookie = "name=value"` in `[rule.crawl]` is sent with every page, by both engines. `consent_click = "<selector>"` is clicked after the load in Chromium; the page is then loaded again, and that second load is the capture's page. This works for sites that remember the choice in a cookie.
+- Chromium runs restricted. It gets a fresh profile in a temporary folder, removed afterwards. All its traffic goes to the proxy, loopback included. Its own name lookups all fail and WebRTC may not send UDP around the proxy, so the proxy is its only way out. Background services (updates, sync, translation, metrics) are off. It trusts the proxy's certificates by their key, and checks all others as usual. Chromium's own sandbox stays on, except where the system blocks it (Linux CI runners and this project's test server need `sandbox = false`).
+- It sends the crawler token with every request, so its 429 and 503 answers are treated like the HTTP engine's.
+
 The proxy engine can build on [hudsucker](https://docs.rs/crate/hudsucker/latest), a Rust interception proxy with HTTP/2 and WebSocket support, licensed MIT or Apache-2.0. In version 0.25, a connection that is neither HTTP nor TLS after `CONNECT` is tunnelled to the real host without asking the handler. The same happens for hosts the proxy does not intercept. That breaks the offline guarantee, so FeroVault carries a patch (`vendor/hudsucker`) until the upstream project has a hook: `should_tunnel` is asked before any tunnel is opened and can refuse it. The patch also adds a `websocket-tls` feature: without it, hudsucker 0.25 ignores the TLS settings it is given for WebSocket connections to the site, unless its `rustls-client` feature (with its own root list) is on.
 
 ### Capture quality
@@ -227,7 +237,7 @@ quota = "10GB"
 
 **Dry run.** Every rule can be tested before it is saved. The result lists matching URLs already seen, the rule that decided each one, and an estimated size based on a small sample crawl. The sample starts at the rule's `crawl.start` URLs, follows links the rule would archive up to its depth, and multiplies the bytes kept per page by `max_pages`. `ferovault rules dry-run` runs it against a store. The sample pages are fetched through the proxy, marked so that they are not archived, with robots.txt and the rate obeyed; the command line gets the sample once it can reach a running server.
 
-**Rule file.** Besides `[[rule]]`, a file has `never_archive`, a server `quota`, and `[[collection]]` entries with their own `quota` and `retain`. Unknown keys are refused, so a typo is an error, and all problems are listed at once. Sizes use KB, MB and GB (powers of 1000) or KiB, MiB and GiB (powers of 1024). Retention is `keep = "all"`, `"changed-only"`, `"last"` (with `last = N`) or `"thinning"` (with steps, or the default above). `[rule.crawl]` also has `robots` (default true) and `private_network` (default false). The `crawl`, `compare` and `retain` settings are checked when the file is loaded and used by their own steps.
+**Rule file.** Besides `[[rule]]`, a file has `never_archive`, a server `quota`, and `[[collection]]` entries with their own `quota` and `retain`. Unknown keys are refused, so a typo is an error, and all problems are listed at once. Sizes use KB, MB and GB (powers of 1000) or KiB, MiB and GiB (powers of 1024). Retention is `keep = "all"`, `"changed-only"`, `"last"` (with `last = N`) or `"thinning"` (with steps, or the default above). `[rule.crawl]` also has `robots` (default true), `private_network` (default false), `consent_cookie` and `consent_click`. The `crawl`, `compare` and `retain` settings are checked when the file is loaded and used by their own steps.
 
 ## Comparison
 

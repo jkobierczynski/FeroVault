@@ -24,6 +24,7 @@ pub struct HttpSampler {
     interval: Duration,
     robots: bool,
     private_network: bool,
+    cookie: Option<String>,
     origins: HashMap<String, (Option<Robots>, Option<bool>)>,
     last: HashMap<String, Instant>,
 }
@@ -48,6 +49,7 @@ impl HttpSampler {
                 .unwrap_or(Duration::from_secs(1)),
             robots: crawl.robots,
             private_network: crawl.private_network,
+            cookie: crawl.consent_cookie.clone(),
             origins: HashMap::new(),
             last: HashMap::new(),
         })
@@ -95,6 +97,7 @@ impl Sampler for HttpSampler {
             referer: None,
             record: false,
             keep: PAGE_KEEP,
+            cookie: self.cookie.as_deref(),
         };
         let r = self.rt.block_on(fetcher.get(&u, p));
         self.last.insert(origin, Instant::now());

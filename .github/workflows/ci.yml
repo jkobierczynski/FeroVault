@@ -85,6 +85,13 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends libnss3-tools
           echo FEROVAULT_REQUIRE_NSS=1 >> "$GITHUB_ENV"
 
+      # The Chromium engine tests (crates/crawler/tests/chromium.rs) need
+      # Chrome; these images have it, so require the tests there.
+      - name: Chromium tests required
+        if: matrix.os != 'ubuntu-24.04-arm'
+        shell: bash
+        run: echo FEROVAULT_CHROMIUM=1 >> "$GITHUB_ENV"
+
       - name: test
         shell: bash
         # A hung test must not hold the job for its full hour.

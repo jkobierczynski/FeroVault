@@ -30,6 +30,7 @@
 //! the jobs to resume with [`Crawler::run`]. What was fetched is not
 //! fetched again.
 
+mod chromium;
 mod fetch;
 mod links;
 mod private;
@@ -42,11 +43,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ferovault_rules::{Decision, RuleId, RuleSet, schema};
+use ferovault_rules::{Decision, Engine, RuleId, RuleSet, schema};
 use ferovault_urlnorm::{CanonicalUrl, ParamLists, canonical};
 use tokio::sync::watch;
 use url::Url;
 
+pub use chromium::{Browser, ChromiumConfig, ChromiumError, LoadOptions, Loaded, spki_pin};
 pub use fetch::{FetchConfig, FetchError, Fetched, Fetcher, PAGE_KEEP, Purpose};
 pub use links::{Found, MetaRobots, find as find_links};
 pub use private::is_private;
@@ -97,6 +99,8 @@ pub struct Report {
     pub robots_skipped: u64,
     /// URLs refused for their private address.
     pub private_refused: u64,
+    /// Pages loaded in Chromium (also counted in `pages`).
+    pub chromium_pages: u64,
     /// The run stopped because it was asked to, not because it finished.
     pub stopped: bool,
 }
@@ -107,6 +111,7 @@ pub struct Crawler {
     fetcher: Fetcher,
     rules: Arc<RuleSet>,
     params: ParamLists,
+    chromium: Option<ChromiumConfig>,
 }
 
 impl std::fmt::Debug for Crawler {
@@ -196,7 +201,15 @@ impl Crawler {
             fetcher: Fetcher::new(fetch)?,
             rules,
             params: ParamLists::default(),
+            chromium: None,
         })
+    }
+
+    /// Use Chromium for rules with `engine = "chromium"` or `"auto"`.
+    /// Without it, `auto` uses HTTP only and `chromium` pages fail.
+    pub fn with_chromium(mut self, cfg: ChromiumConfig) -> Self {
+        self.chromium = Some(cfg);
+        self
     }
 
     /// A new job for the rule named `rule`, with its start URLs queued.
@@ -268,9 +281,14 @@ impl Crawler {
             .unwrap_or(Duration::from_secs(1));
         let mut origins: HashMap<String, Origin> = HashMap::new();
         let mut report = Report::default();
+        // The browser lives for this run and is closed at its end.
+        let mut engines = Engines::default();
         loop {
             if *stop.borrow() {
                 report.stopped = true;
+                if let Some(b) = engines.browser.take() {
+                    b.close().await;
+                }
                 return Ok(report);
             }
             let it = match self.queue.next(job, now_ms())? {
@@ -347,25 +365,182 @@ impl Crawler {
                 Some(d) if d > interval => d.min(Duration::from_secs(60)),
                 _ => interval,
             };
-            self.fetch_item(job, rule, &it, &url, gap, limits, &mut report)
-                .await?;
+            let step = Step {
+                job,
+                rule,
+                it: &it,
+                url: &url,
+                gap,
+                limits,
+                crawl: &crawl,
+            };
+            self.fetch_item(&step, &mut engines, &mut report).await?;
+        }
+        if let Some(b) = engines.browser.take() {
+            b.close().await;
         }
         self.queue.finish(job, now_ms())?;
         Ok(report)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn fetch_item(
+    /// The browser for this run, started on first use.
+    async fn browser<'e>(&self, eng: &'e mut Engines) -> Result<&'e Browser, String> {
+        if eng.browser.is_none() {
+            if let Some(e) = &eng.failed {
+                return Err(e.clone());
+            }
+            let Some(cfg) = &self.chromium else {
+                return Err("Chromium is not configured".into());
+            };
+            let fc = self.fetcher.config();
+            match Browser::start(cfg, fc.proxy, &fc.token).await {
+                Ok(b) => eng.browser = Some(b),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Chromium did not start");
+                    eng.failed = Some(e.to_string());
+                    return Err(e.to_string());
+                }
+            }
+        }
+        Ok(eng.browser.as_ref().expect("started above"))
+    }
+
+    /// Load a page in Chromium. A broken browser is dropped, so the next
+    /// page starts a new one.
+    async fn chromium_load(&self, s: &Step<'_>, eng: &mut Engines) -> Result<Loaded, String> {
+        let o = LoadOptions {
+            referer: s.it.referer.as_deref(),
+            cookie: s.crawl.consent_cookie.as_deref(),
+            click: s.crawl.consent_click.as_deref(),
+        };
+        let b = self.browser(eng).await?;
+        match b.load(s.url.as_str(), o).await {
+            Ok(l) => Ok(l),
+            Err(e) => {
+                if matches!(e, ChromiumError::Protocol(_))
+                    && let Some(b) = eng.browser.take()
+                {
+                    b.close().await;
+                }
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// 429 or 503: hold the host and put the item back (or give up).
+    fn hold_back(
         &self,
-        job: JobId,
-        rule: RuleId,
-        it: &Item,
-        url: &Url,
-        gap: Duration,
-        limits: Limits,
+        s: &Step<'_>,
+        status: u16,
+        retry: Option<&str>,
         report: &mut Report,
     ) -> Result<(), Error> {
+        let done = now_ms();
+        let level = self.queue.backoff(s.job, &s.it.host)? + 1;
+        let wait = retry
+            .and_then(|v| retry_after(v, done))
+            .unwrap_or_else(|| backoff(level))
+            .min(MAX_BACKOFF)
+            .max(s.gap);
+        self.queue
+            .hold_host(s.job, &s.it.host, done + ms(wait), level)?;
+        report.backoffs += 1;
+        let note = format!("status {status}");
+        if s.it.attempts + 1 >= MAX_ATTEMPTS {
+            self.queue.set(s.it.id, "failed", Some(&note))?;
+            report.failed += 1;
+        } else {
+            self.queue.retry(s.it.id, s.it.attempts + 1, 0, &note)?;
+        }
+        Ok(())
+    }
+
+    /// A request failed: retry later, or give up.
+    fn failed(
+        &self,
+        s: &Step<'_>,
+        error: &str,
+        fatal: bool,
+        report: &mut Report,
+    ) -> Result<(), Error> {
+        tracing::info!(url = %s.url, error, "fetch failed");
+        let done = now_ms();
+        let level = self.queue.backoff(s.job, &s.it.host)?;
+        self.queue
+            .hold_host(s.job, &s.it.host, done + ms(s.gap), level)?;
+        let attempts = s.it.attempts + 1;
+        if fatal || attempts >= MAX_ATTEMPTS {
+            self.queue.set(s.it.id, "failed", Some(error))?;
+            report.failed += 1;
+        } else {
+            self.queue
+                .retry(s.it.id, attempts, done + ms(backoff(attempts)), error)?;
+        }
+        Ok(())
+    }
+
+    /// Queue the links of a page one level deeper.
+    fn follow(&self, s: &Step<'_>, links: &[String]) -> Result<(), Error> {
+        if s.it.depth >= s.limits.depth {
+            return Ok(());
+        }
+        for u in links {
+            let next = Queued {
+                kind: Kind::Page,
+                dest: "document",
+                depth: s.it.depth + 1,
+                referer: Some(&s.it.url),
+            };
+            self.enqueue(s.job, s.rule, u, next, s.limits)?;
+        }
+        Ok(())
+    }
+
+    /// A page with the Chromium engine only.
+    async fn chromium_page(
+        &self,
+        s: &Step<'_>,
+        eng: &mut Engines,
+        report: &mut Report,
+    ) -> Result<(), Error> {
+        let l = match self.chromium_load(s, eng).await {
+            Ok(l) => l,
+            Err(e) => {
+                // Without a browser there is nothing to retry.
+                let fatal = eng.failed.is_some() || self.chromium.is_none();
+                return self.failed(s, &format!("Chromium: {e}"), fatal, report);
+            }
+        };
+        match l.status {
+            Some(st @ (429 | 503)) => {
+                return self.hold_back(s, st, l.retry_after.as_deref(), report);
+            }
+            None => return self.failed(s, "Chromium: no response", false, report),
+            Some(_) => {}
+        }
+        self.queue
+            .hold_host(s.job, &s.it.host, now_ms() + ms(s.gap), 0)?;
+        report.pages += 1;
+        report.chromium_pages += 1;
+        self.queue.set(
+            s.it.id,
+            "done",
+            Some(&format!("status {}, Chromium", l.status.unwrap_or(0))),
+        )?;
+        self.follow(s, &l.links)
+    }
+
+    async fn fetch_item(
+        &self,
+        s: &Step<'_>,
+        eng: &mut Engines,
+        report: &mut Report,
+    ) -> Result<(), Error> {
+        let (it, url) = (s.it, s.url);
         let page = it.kind == Kind::Page;
+        if page && s.crawl.engine == Engine::Chromium {
+            return self.chromium_page(s, eng, report).await;
+        }
         let p = Purpose {
             dest: if page {
                 "document"
@@ -375,61 +550,29 @@ impl Crawler {
             referer: it.referer.as_deref(),
             record: true,
             keep: if page { PAGE_KEEP } else { 0 },
+            cookie: s.crawl.consent_cookie.as_deref(),
         };
-        let result = self.fetcher.get(url, p).await;
-        let done = now_ms();
-        let level = self.queue.backoff(job, &it.host)?;
-        let attempts = it.attempts + 1;
-        let r = match result {
+        let r = match self.fetcher.get(url, p).await {
             Ok(r) => r,
             Err(e) => {
-                tracing::info!(url = %url, error = %e, "fetch failed");
-                self.queue.hold_host(job, &it.host, done + ms(gap), level)?;
-                if attempts >= MAX_ATTEMPTS || matches!(e, FetchError::Tls(_) | FetchError::Url(_))
-                {
-                    self.queue.set(it.id, "failed", Some(&e.to_string()))?;
-                    report.failed += 1;
-                } else {
-                    self.queue.retry(
-                        it.id,
-                        attempts,
-                        done + ms(backoff(attempts)),
-                        &e.to_string(),
-                    )?;
-                }
-                return Ok(());
+                let fatal = matches!(e, FetchError::Tls(_) | FetchError::Url(_));
+                return self.failed(s, &e.to_string(), fatal, report);
             }
         };
         if matches!(r.status, 429 | 503) {
-            let level = level + 1;
-            let wait = r
-                .header("retry-after")
-                .and_then(|v| retry_after(v, done))
-                .unwrap_or_else(|| backoff(level))
-                .min(MAX_BACKOFF)
-                .max(gap);
-            self.queue
-                .hold_host(job, &it.host, done + ms(wait), level)?;
-            report.backoffs += 1;
-            let note = format!("status {}", r.status);
-            if attempts >= MAX_ATTEMPTS {
-                self.queue.set(it.id, "failed", Some(&note))?;
-                report.failed += 1;
-            } else {
-                self.queue.retry(it.id, attempts, 0, &note)?;
-            }
-            return Ok(());
+            return self.hold_back(s, r.status, r.header("retry-after"), report);
         }
-        self.queue.hold_host(job, &it.host, done + ms(gap), 0)?;
+        self.queue
+            .hold_host(s.job, &it.host, now_ms() + ms(s.gap), 0)?;
         if page {
             report.pages += 1;
         } else {
             report.requisites += 1;
         }
-        self.queue
-            .set(it.id, "done", Some(&format!("status {}", r.status)))?;
+        let mut note = format!("status {}", r.status);
         // Redirects: the target takes the item's place.
         if (300..400).contains(&r.status) {
+            self.queue.set(it.id, "done", Some(&note))?;
             if let Some(to) = r.header("location").and_then(|l| url.join(l).ok()) {
                 let next = Queued {
                     kind: it.kind,
@@ -437,7 +580,7 @@ impl Crawler {
                     depth: it.depth,
                     referer: it.referer.as_deref(),
                 };
-                self.enqueue(job, rule, to.as_str(), next, limits)?;
+                self.enqueue(s.job, s.rule, to.as_str(), next, s.limits)?;
             }
             return Ok(());
         }
@@ -445,9 +588,29 @@ impl Crawler {
             .header("content-type")
             .is_some_and(|c| c.to_ascii_lowercase().contains("html"));
         if !page || !is_html || r.status >= 400 {
+            self.queue.set(it.id, "done", Some(&note))?;
             return Ok(());
         }
         let html = String::from_utf8_lossy(r.body.as_deref().unwrap_or(&[])).into_owned();
+        // Automatic engine: a page with little text but scripts is loaded
+        // again in Chromium. Both loads land in the same capture, and the
+        // rendered one is the page.
+        if s.crawl.engine == Engine::Auto && self.chromium.is_some() && links::needs_js(&html) {
+            tokio::time::sleep(s.gap).await;
+            match self.chromium_load(s, eng).await {
+                Ok(l) if l.status.is_some_and(|st| st < 400) => {
+                    report.chromium_pages += 1;
+                    self.queue
+                        .hold_host(s.job, &it.host, now_ms() + ms(s.gap), 0)?;
+                    self.queue
+                        .set(it.id, "done", Some(&format!("{note}, Chromium")))?;
+                    return self.follow(s, &l.links);
+                }
+                Ok(l) => note.push_str(&format!(", Chromium status {:?}", l.status)),
+                Err(e) => note.push_str(&format!(", Chromium failed: {e}")),
+            }
+        }
+        self.queue.set(it.id, "done", Some(&note))?;
         let (found, _) = links::find(&html, url);
         for (u, dest) in &found.requisites {
             let next = Queued {
@@ -456,20 +619,9 @@ impl Crawler {
                 depth: it.depth,
                 referer: Some(&it.url),
             };
-            self.enqueue(job, rule, u, next, limits)?;
+            self.enqueue(s.job, s.rule, u, next, s.limits)?;
         }
-        if it.depth < limits.depth {
-            for u in &found.links {
-                let next = Queued {
-                    kind: Kind::Page,
-                    dest: "document",
-                    depth: it.depth + 1,
-                    referer: Some(&it.url),
-                };
-                self.enqueue(job, rule, u, next, limits)?;
-            }
-        }
-        Ok(())
+        self.follow(s, &found.links)
     }
 
     /// Queue a page the job's rule archives, or a requisite any rule
@@ -515,6 +667,7 @@ pub(crate) async fn fetch_robots(fetcher: &Fetcher, url: &Url) -> Option<Robots>
         referer: None,
         record: false,
         keep: robots::MAX_LEN,
+        cookie: None,
     };
     let token = fetcher.config().product_token().to_owned();
     for _ in 0..5 {
@@ -540,6 +693,24 @@ pub(crate) async fn fetch_robots(fetcher: &Fetcher, url: &Url) -> Option<Robots>
     }
     // Too many redirects: RFC 9309 treats that as unavailable (4xx).
     Some(Robots::allow_all())
+}
+
+/// One item being fetched.
+struct Step<'a> {
+    job: JobId,
+    rule: RuleId,
+    it: &'a Item,
+    url: &'a Url,
+    gap: Duration,
+    limits: Limits,
+    crawl: &'a schema::Crawl,
+}
+
+/// The Chromium browser of a run, or why it is not there.
+#[derive(Default)]
+struct Engines {
+    browser: Option<Browser>,
+    failed: Option<String>,
 }
 
 #[derive(Clone, Copy)]

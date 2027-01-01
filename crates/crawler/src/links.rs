@@ -136,6 +136,36 @@ pub fn find(html: &str, base: &Url) -> (Found, MetaRobots) {
     (f, meta)
 }
 
+/// A page needs scripts to show its content if it has under this many
+/// characters of visible text and at least one script.
+pub const JS_TEXT_BELOW: usize = 256;
+
+/// Whether an HTML page looks like it needs JavaScript: little visible text
+/// (scripts, styles and templates left out) and at least one script.
+pub fn needs_js(html: &str) -> bool {
+    let doc = Html::parse_document(html);
+    let scripts = doc.select(&sel("script")).count();
+    if scripts == 0 {
+        return false;
+    }
+    let mut text = 0;
+    if let Some(body) = doc.select(&sel("body")).next() {
+        for node in body.descendants() {
+            if let Some(t) = node.value().as_text() {
+                let hidden = node.ancestors().any(|a| {
+                    a.value().as_element().is_some_and(|e| {
+                        matches!(e.name(), "script" | "style" | "noscript" | "template")
+                    })
+                });
+                if !hidden {
+                    text += t.split_whitespace().map(str::len).sum::<usize>();
+                }
+            }
+        }
+    }
+    text < JS_TEXT_BELOW
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +202,18 @@ mod tests {
                 ("https://a.example/dir/q@2x.webp", "image"),
             ]
         );
+    }
+
+    #[test]
+    fn js_heuristic() {
+        assert!(needs_js(
+            r#"<div id=app></div><script src=app.js></script><noscript>Please enable JavaScript to see this long explanation of why</noscript>"#
+        ));
+        let long = "word ".repeat(100);
+        assert!(!needs_js(&format!(
+            "<p>{long}</p><script src=app.js></script>"
+        )));
+        assert!(!needs_js("<p>short, but no scripts</p>"));
     }
 
     #[test]

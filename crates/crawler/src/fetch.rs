@@ -73,6 +73,8 @@ pub struct Purpose<'a> {
     /// Keep at most this many body bytes (decoded). The rest is still read,
     /// so that the proxy's copy is complete.
     pub keep: usize,
+    /// A `name=value` cookie to send (the rule's consent cookie).
+    pub cookie: Option<&'a str>,
 }
 
 /// A response.
@@ -249,6 +251,11 @@ impl Fetcher {
             && let Ok(v) = HeaderValue::from_str(r)
         {
             b = b.header("referer", v);
+        }
+        if let Some(c) = p.cookie
+            && let Ok(v) = HeaderValue::from_str(c.trim())
+        {
+            b = b.header("cookie", v);
         }
         let req = b
             .body(Empty::<Bytes>::new())
