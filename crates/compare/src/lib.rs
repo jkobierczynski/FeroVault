@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jurgen Kobierczynski
 
-//! Capture comparison, steps 1 to 3 of DESIGN.md (Comparison), and noise
-//! suggestions. Steps 4 and 5 (structure, visual) come in step 2f; alerts
-//! in 2g.
+//! Capture comparison, the five steps of DESIGN.md (Comparison), noise
+//! suggestions, and comparisons on demand from the archive (two captures,
+//! or a whole site at two moments). Alerts come in 2g.
 //!
 //! 1. **Conditional request**: [`conditional_headers`] makes
 //!    `If-None-Match` and `If-Modified-Since` from the last response. A
@@ -13,11 +13,24 @@
 //!    without scripts, styles and the rule's ignored regions, each with the
 //!    region it is in. [`compare_text`] compares two texts word by word.
 //!
+//! 4. **Structure**: [`structure::Structure`] lists links, headings,
+//!    forms, scripts and response headers; [`structure::compare_structure`]
+//!    says which were added or removed.
+//! 5. **Visual**: [`visual::compare_images`] finds the changed areas of two
+//!    screenshots and [`visual::highlight`] marks them.
+//!
+//! [`site::compare_site`] compares two versions of a site page by page;
+//! [`archive`] reads both sides from the store.
+//!
 //! [`Noise`] follows which regions change from check to check, and
 //! suggests ignoring a region that changed in [`STREAK`] checks in a row.
 
+pub mod archive;
 mod noise;
+pub mod site;
+pub mod structure;
 mod text;
+pub mod visual;
 
 pub use noise::{Noise, STREAK};
 pub use text::{Text, TextError};

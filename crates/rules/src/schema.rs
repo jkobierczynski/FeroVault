@@ -264,6 +264,14 @@ pub struct Compare {
     /// so that an unchanged page is not downloaded (default true).
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub conditional: bool,
+    /// Compare links, headings, forms, scripts and headers of changed
+    /// pages in every run (step 4; default false).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structure: bool,
+    /// Take a screenshot of each page in every run and compare it with the
+    /// last one (step 5; needs `engine = "chromium"`; default false).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visual: bool,
 }
 
 /// Retention settings.

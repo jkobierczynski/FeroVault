@@ -217,6 +217,44 @@ pub struct Loaded {
     /// The rendered page (`document.documentElement.outerHTML`), for
     /// comparison; at most 8 MiB.
     pub html: Option<String>,
+    /// A PNG of the whole page, [`SHOT_WIDTH`] pixels wide (one pixel per
+    /// CSS pixel) and at most [`SHOT_MAX_HEIGHT`] high, when asked for.
+    pub screenshot: Option<Vec<u8>>,
+}
+
+/// Width of screenshots, in pixels: the window width.
+pub const SHOT_WIDTH: u32 = 1280;
+/// Screenshots stop at this height, in pixels.
+pub const SHOT_MAX_HEIGHT: u32 = 8000;
+
+/// Decode standard base64 (the DevTools screenshot data).
+fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for chunk in s.chunks(4) {
+        let mut n = 0u32;
+        for (i, &c) in chunk.iter().enumerate() {
+            n |= val(c)? << (18 - 6 * i);
+        }
+        let bytes = n.to_be_bytes();
+        match chunk.len() {
+            4 => out.extend_from_slice(&bytes[1..4]),
+            3 => out.extend_from_slice(&bytes[1..3]),
+            2 => out.push(bytes[1]),
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// What a page load should do.
@@ -228,6 +266,8 @@ pub struct LoadOptions<'a> {
     pub cookie: Option<&'a str>,
     /// A selector to click after the load; the page is then loaded again.
     pub click: Option<&'a str>,
+    /// Take a screenshot of the page once it is loaded and scrolled.
+    pub screenshot: bool,
 }
 
 fn args(cfg: &ChromiumConfig, proxy: std::net::SocketAddr, profile: &Path) -> Vec<String> {
@@ -607,14 +647,66 @@ impl Browser {
             .await?
             .as_str()
             .map(str::to_owned);
+        let screenshot = if o.screenshot {
+            Some(self.screenshot(s).await?)
+        } else {
+            None
+        };
         Ok(Loaded {
             html,
+            screenshot,
             status: net.status,
             retry_after: net.retry_after,
             links,
             requests: net.seen.len(),
             consent_clicked: clicked,
         })
+    }
+
+    /// The whole page from the top, at one pixel per CSS pixel, without
+    /// animations, transitions and the text cursor, so that two loads of
+    /// the same page give the same picture.
+    async fn screenshot(&self, s: Option<&str>) -> Result<Vec<u8>, ChromiumError> {
+        let h = self
+            .eval(
+                s,
+                &format!(
+                    r#"(async () => {{
+                        const st = document.createElement('style');
+                        st.textContent = '*, *::before, *::after {{ animation: none !important; transition: none !important; caret-color: transparent !important; }}';
+                        (document.head || document.documentElement).appendChild(st);
+                        window.scrollTo(0, 0);
+                        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                        const d = document.documentElement, b = document.body;
+                        const h = Math.max(d.scrollHeight, b ? b.scrollHeight : 0, window.innerHeight);
+                        return Math.min(h, {SHOT_MAX_HEIGHT});
+                    }})()"#
+                ),
+            )
+            .await?
+            .as_f64()
+            .unwrap_or(f64::from(self.cfg.height));
+        let r = self
+            .call(
+                s,
+                "Page.captureScreenshot",
+                json!({
+                    "format": "png",
+                    "captureBeyondViewport": true,
+                    "fromSurface": true,
+                    "clip": {
+                        "x": 0, "y": 0,
+                        "width": SHOT_WIDTH.min(self.cfg.width),
+                        "height": h,
+                        "scale": 1.0 / self.cfg.scale,
+                    },
+                }),
+            )
+            .await?;
+        r["data"]
+            .as_str()
+            .and_then(unbase64)
+            .ok_or_else(|| ChromiumError::Protocol("screenshot: no data".to_owned()))
     }
 
     async fn eval(&self, s: Option<&str>, js: &str) -> Result<Value, ChromiumError> {
@@ -727,6 +819,14 @@ impl Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unbase64_decodes() {
+        assert_eq!(unbase64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(unbase64("aGVsbG8h").unwrap(), b"hello!");
+        assert_eq!(unbase64("aGk=").unwrap(), b"hi");
+        assert!(unbase64("a$==").is_none());
+    }
 
     #[test]
     fn base64_matches_known_values() {

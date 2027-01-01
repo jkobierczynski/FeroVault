@@ -13,8 +13,10 @@ publish = false
 workspace = true
 
 [dependencies]
+ferovault-compare = { path = "../compare" }
 ferovault-rules = { path = "../rules" }
 ferovault-store = { path = "../store" }
+time = { version = "0.3", features = ["parsing"] }
 
 [dev-dependencies]
 tempfile = "3"

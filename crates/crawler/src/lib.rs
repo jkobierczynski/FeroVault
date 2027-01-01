@@ -52,7 +52,10 @@ use ferovault_urlnorm::{CanonicalUrl, ParamLists, canonical};
 use tokio::sync::watch;
 use url::Url;
 
-pub use chromium::{Browser, ChromiumConfig, ChromiumError, LoadOptions, Loaded, spki_pin};
+pub use chromium::{
+    Browser, ChromiumConfig, ChromiumError, LoadOptions, Loaded, SHOT_MAX_HEIGHT, SHOT_WIDTH,
+    spki_pin,
+};
 pub use fetch::{FetchConfig, FetchError, Fetched, Fetcher, PAGE_KEEP, Purpose};
 pub use links::{Found, MetaRobots, find as find_links};
 pub use private::is_private;
@@ -60,9 +63,10 @@ pub use queue::{JobId, Kind, Progress};
 pub use robots::Robots;
 pub use sampler::HttpSampler;
 
-use ferovault_compare::{
-    Change, Noise, Step as CompareStep, Text, Verdict, compare_text, conditional_headers,
-};
+use ferovault_compare::site::{PageVersion, page_verdict};
+use ferovault_compare::structure::{Structure, compare_structure};
+use ferovault_compare::visual::{Image, compare_images, highlight};
+use ferovault_compare::{Noise, Step as CompareStep, Text, Verdict, conditional_headers};
 pub use queue::{ChangeRecord, PageState};
 use queue::{Item, Next, Queue};
 
@@ -124,6 +128,10 @@ pub struct Report {
     pub significant: u64,
     /// Regions that changed in several checks in a row: (page, region).
     pub suggestions: Vec<(String, String)>,
+    /// Changed pages whose structure changed (step 4).
+    pub structure_changes: u64,
+    /// Changed pages whose screenshot changed (step 5).
+    pub visual_changes: u64,
     /// The run stopped because it was asked to, not because it finished.
     pub stopped: bool,
 }
@@ -319,6 +327,8 @@ impl Crawler {
                 .and_then(|c| c.alert_at)
                 .map(|p| p.0 / 100.0),
             conditional: spec_cmp.as_ref().is_none_or(|c| c.conditional),
+            structure: spec_cmp.as_ref().is_some_and(|c| c.structure),
+            visual: spec_cmp.as_ref().is_some_and(|c| c.visual),
         };
         let mut origins: HashMap<String, Origin> = HashMap::new();
         let mut report = Report::default();
@@ -454,6 +464,7 @@ impl Crawler {
             referer: s.it.referer.as_deref(),
             cookie: s.crawl.consent_cookie.as_deref(),
             click: s.crawl.consent_click.as_deref(),
+            screenshot: s.cmp.visual,
         };
         let b = self.browser(eng).await?;
         match b.load(s.url.as_str(), o).await {
@@ -521,65 +532,91 @@ impl Crawler {
         Ok(())
     }
 
-    /// Step 2 and 3 of the comparison for a page just fetched, then keep
-    /// what was seen for the next run. `html` is the page's HTML (the
-    /// rendered DOM for Chromium), if it is a page with text.
-    #[allow(clippy::too_many_arguments)]
+    /// Steps 2 to 5 of the comparison for a page just fetched, then keep
+    /// what was seen for the next run. Steps 4 and 5 run only for pages
+    /// whose text changed, and only when the rule asks for them.
     fn observe(
         &self,
         s: &Step<'_>,
         old: Option<PageState>,
-        body: &[u8],
-        html: Option<&str>,
-        etag: Option<&str>,
-        last_modified: Option<&str>,
-        links: &[String],
+        seen: Seen<'_>,
         report: &mut Report,
     ) -> Result<(), Error> {
         let Some(k) = self.page_key(&s.it.url) else {
             return Ok(());
         };
         let rule = &self.rules.rule(s.rule).name;
-        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body)
+        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, seen.body)
             .as_ref()
             .to_vec();
-        let text = html.map(|h| Text::from_html(h, &s.cmp.ignore));
+        let text = seen.html.map(|h| Text::from_html(h, &s.cmp.ignore));
         let verdict = old.as_ref().map(|o| {
-            if o.hash == hash {
-                return Verdict::Unchanged(CompareStep::Hash);
-            }
-            match (
-                &text,
-                o.text.as_deref().and_then(|j| Text::from_json(j).ok()),
-            ) {
-                (Some(new), Some(prev)) => compare_text(&prev, new, s.cmp.alert),
-                // Not text: a different hash is a change.
-                _ => Verdict::Changed(Change {
-                    ratio: 1.0,
-                    words: 0,
-                    total: 0,
-                    hunks: Vec::new(),
-                    regions: Default::default(),
-                    significant: s.cmp.alert.is_some(),
-                }),
-            }
+            page_verdict(
+                &PageVersion {
+                    hash: o.hash.clone(),
+                    text: o.text.as_deref().and_then(|j| Text::from_json(j).ok()),
+                },
+                &PageVersion {
+                    hash: hash.clone(),
+                    text: text.clone(),
+                },
+                s.cmp.alert,
+            )
         });
+        let structure = match (s.cmp.structure, seen.html) {
+            (true, Some(h)) => Some(Structure::from_html(h, &s.it.url, seen.headers.as_deref())),
+            _ => None,
+        };
+        let mut deep = Deep::default();
+        if verdict.as_ref().is_some_and(Verdict::changed) {
+            if let (Some(new), Some(prev)) = (
+                &structure,
+                old.as_ref()
+                    .and_then(|o| o.structure.as_deref())
+                    .and_then(Structure::from_json),
+            ) {
+                let d = compare_structure(&prev, new);
+                if !d.is_empty() {
+                    report.structure_changes += 1;
+                    deep.structure = Some(d.to_string());
+                }
+            }
+            if let (Some(new), Some(prev)) = (seen.shot, self.queue.page_shot(rule, &k)?) {
+                match (Image::from_png(&prev), Image::from_png(new)) {
+                    (Ok(a), Ok(b)) => {
+                        let d = compare_images(&a, &b);
+                        if !d.is_empty() {
+                            report.visual_changes += 1;
+                            deep.highlight = Some(highlight(&b, &d).to_png());
+                        }
+                        deep.visual = Some(d.to_string());
+                    }
+                    (a, b) => {
+                        tracing::warn!(old = ?a.err(), new = ?b.err(), "screenshot not readable")
+                    }
+                }
+            }
+        }
+        if let Some(png) = seen.shot {
+            self.queue.set_page_shot(rule, &k, png)?;
+        }
         let mut noise = old
             .as_ref()
             .and_then(|o| o.noise.as_deref())
             .map(Noise::from_json)
             .unwrap_or_default();
-        self.note_verdict(s, rule, verdict.as_ref(), &mut noise, report)?;
+        self.note_verdict(s, rule, verdict.as_ref(), deep, &mut noise, report)?;
         self.queue.set_page_state(
             rule,
             &k,
             &PageState {
                 hash,
-                etag: etag.map(str::to_owned),
-                last_modified: last_modified.map(str::to_owned),
+                etag: seen.etag.map(str::to_owned),
+                last_modified: seen.last_modified.map(str::to_owned),
                 text: text.map(|t| t.to_json()),
-                links: links.to_vec(),
+                links: seen.links.to_vec(),
                 noise: Some(noise.to_json()),
+                structure: structure.map(|s| s.to_json()),
             },
         )?;
         Ok(())
@@ -592,6 +629,7 @@ impl Crawler {
         s: &Step<'_>,
         rule: &str,
         verdict: Option<&Verdict>,
+        deep: Deep,
         noise: &mut Noise,
         report: &mut Report,
     ) -> Result<(), Error> {
@@ -623,6 +661,9 @@ impl Crawler {
                         ratio: c.ratio,
                         significant: c.significant,
                         diff: v.to_string(),
+                        structure: deep.structure,
+                        visual: deep.visual,
+                        highlight: deep.highlight,
                     },
                 )?;
                 c.regions.clone()
@@ -703,16 +744,7 @@ impl Crawler {
             None => None,
         };
         let dom = l.html.as_deref().unwrap_or("");
-        self.observe(
-            s,
-            old,
-            dom.as_bytes(),
-            Some(dom),
-            None,
-            None,
-            &l.links,
-            report,
-        )?;
+        self.observe(s, old, Seen::rendered(dom, &l), report)?;
         self.follow(s, &l.links)
     }
 
@@ -779,6 +811,7 @@ impl Crawler {
                 s,
                 rule_name,
                 Some(&Verdict::Unchanged(CompareStep::Conditional)),
+                Deep::default(),
                 &mut noise,
                 report,
             )?;
@@ -809,10 +842,23 @@ impl Crawler {
             .header("content-type")
             .is_some_and(|c| c.to_ascii_lowercase().contains("html"));
         let (etag, lm) = (r.header("etag"), r.header("last-modified"));
+        let headers: Vec<(String, String)> = r
+            .headers
+            .iter()
+            .filter_map(|(n, v)| Some((n.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect();
         if !page || !is_html || r.status >= 400 {
             if page && r.status < 300 {
-                let body = r.body.as_deref().unwrap_or(&[]);
-                self.observe(s, old, body, None, etag, lm, &[], report)?;
+                let seen = Seen {
+                    body: r.body.as_deref().unwrap_or(&[]),
+                    html: None,
+                    headers: Some(headers),
+                    etag,
+                    last_modified: lm,
+                    links: &[],
+                    shot: None,
+                };
+                self.observe(s, old, seen, report)?;
             }
             self.queue.set(it.id, "done", Some(&note))?;
             return Ok(());
@@ -832,16 +878,7 @@ impl Crawler {
                         .set(it.id, "done", Some(&format!("{note}, Chromium")))?;
                     // Compare what the browser showed, not the empty shell.
                     let dom = l.html.as_deref().unwrap_or("");
-                    self.observe(
-                        s,
-                        old,
-                        dom.as_bytes(),
-                        Some(dom),
-                        None,
-                        None,
-                        &l.links,
-                        report,
-                    )?;
+                    self.observe(s, old, Seen::rendered(dom, &l), report)?;
                     return self.follow(s, &l.links);
                 }
                 Ok(l) => note.push_str(&format!(", Chromium status {:?}", l.status)),
@@ -850,16 +887,16 @@ impl Crawler {
         }
         self.queue.set(it.id, "done", Some(&note))?;
         let (found, _) = links::find(&html, url);
-        self.observe(
-            s,
-            old,
-            html.as_bytes(),
-            Some(&html),
+        let seen = Seen {
+            body: html.as_bytes(),
+            html: Some(&html),
+            headers: Some(headers),
             etag,
-            lm,
-            &found.links,
-            report,
-        )?;
+            last_modified: lm,
+            links: &found.links,
+            shot: None,
+        };
+        self.observe(s, old, seen, report)?;
         for (u, dest) in &found.requisites {
             let next = Queued {
                 kind: Kind::Requisite,
@@ -961,6 +998,45 @@ struct CompareOpts {
     ignore: Vec<scraper::Selector>,
     alert: Option<f64>,
     conditional: bool,
+    structure: bool,
+    visual: bool,
+}
+
+/// What a page gave, for the comparison.
+struct Seen<'a> {
+    /// The body (the rendered DOM for Chromium).
+    body: &'a [u8],
+    /// The page's HTML, for pages with text.
+    html: Option<&'a str>,
+    /// Response headers; unknown for pages loaded in Chromium.
+    headers: Option<Vec<(String, String)>>,
+    etag: Option<&'a str>,
+    last_modified: Option<&'a str>,
+    links: &'a [String],
+    /// A PNG screenshot, for rules with `visual = true`.
+    shot: Option<&'a [u8]>,
+}
+
+impl<'a> Seen<'a> {
+    fn rendered(dom: &'a str, l: &'a Loaded) -> Self {
+        Seen {
+            body: dom.as_bytes(),
+            html: Some(dom),
+            headers: None,
+            etag: None,
+            last_modified: None,
+            links: &l.links,
+            shot: l.screenshot.as_deref(),
+        }
+    }
+}
+
+/// Steps 4 and 5 for a changed page.
+#[derive(Default)]
+struct Deep {
+    structure: Option<String>,
+    visual: Option<String>,
+    highlight: Option<Vec<u8>>,
 }
 
 /// The Chromium browser of a run, or why it is not there.

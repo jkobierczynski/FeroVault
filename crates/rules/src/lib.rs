@@ -331,6 +331,16 @@ impl RuleSet {
                         p.add(format!("{at}: compare.ignore[{j}]"), format!("{s:?}: {e}"));
                     }
                 }
+                if cmp.visual
+                    && r.crawl
+                        .as_ref()
+                        .is_none_or(|c| c.engine != Engine::Chromium)
+                {
+                    p.add(
+                        format!("{at}: compare.visual"),
+                        "screenshots need [rule.crawl] with engine = \"chromium\"",
+                    );
+                }
             }
             if let Some(rt) = &r.retain {
                 check_retain(&at, rt, &mut p);
