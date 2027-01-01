@@ -93,16 +93,27 @@ const C: (&str, &[&str]) = (
 fn workload(store: &Store) -> Result<()> {
     let a = capture(store, A.0, A.1)?;
     let b = capture(store, B.0, B.1)?;
+    // Pins and the trash go into the log too (2h1).
+    store.pin(b)?;
+    store.trash(a, 5)?;
+    store.pin_page(B.0)?;
     store.delete(a)?;
-    // Repacks, and rewrites the log (a's two records are dead).
+    // Repacks, and rewrites the log (a's records are dead).
     store.gc(&GcOptions::thorough())?;
-    capture(store, C.0, C.1)?;
+    let c = capture(store, C.0, C.1)?;
+    store.trash(c, 7)?;
+    store.restore(c)?;
+    store.trash(c, 9)?;
+    store.unpin(b)?;
+    store.pin_page(C.0)?;
+    store.unpin_page(B.0)?;
     store.delete(b)?;
     // An abandoned batch: its blobs must never become visible.
     let mut batch = store.batch();
     batch.put(b"abandoned")?;
     drop(batch);
-    capture(store, A.0, A.1)?;
+    let a2 = capture(store, A.0, A.1)?;
+    store.pin(a2)?;
     store.gc(&GcOptions::thorough())?;
     Ok(())
 }
@@ -298,6 +309,70 @@ fn crash_at_every_step() {
         assert_eq!((s.unreferenced, s.dead_pack_bytes), (0, 0), "{ctx}: {s:?}");
         assert_eq!(orphan_loose(&store), 0, "{ctx}");
     }
+}
+
+/// A store from 2h: pins and trash in the index, a version-1 log without
+/// them. Opening it writes them into a version-2 log, so a rebuild keeps
+/// them. Control: rebuilding straight from the old log loses them, which
+/// is what 2h did.
+#[test]
+fn a_log_from_before_marks_is_upgraded_with_the_index_marks() {
+    let setup = |dir: &Path| -> (CaptureId, CaptureId) {
+        let store = Store::open_with(dir, opts()).unwrap();
+        let a = capture(&store, A.0, A.1).unwrap();
+        let b = capture(&store, B.0, B.1).unwrap();
+        store.pin(a).unwrap();
+        store.trash(b, 5).unwrap();
+        store.pin_page(A.0).unwrap();
+        drop(store);
+        let db = index::open(&dir.join("index.sqlite")).unwrap();
+        let live = index::live(&db).unwrap();
+        let st = index::log_state(&db).unwrap();
+        log::write_v1(dir, st.generation, &live);
+        index::set_log_state(
+            &db,
+            index::LogState {
+                generation: st.generation,
+                seq: live.len() as u64,
+                pending: None,
+            },
+        )
+        .unwrap();
+        (a, b)
+    };
+    let remove_index = |dir: &Path| {
+        for ext in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(dir.join(format!("index.sqlite{ext}")));
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = setup(dir.path());
+    assert_eq!(log::version(dir.path()), 1);
+    let store = Store::open_with(dir.path(), opts()).unwrap();
+    assert_eq!(log::version(dir.path()), 2, "upgraded on open");
+    assert_consistent(&store, "upgraded");
+    drop(store);
+    remove_index(dir.path());
+    let store = Store::open_with(dir.path(), opts()).unwrap();
+    assert!(store.rebuild_report().is_some());
+    assert!(store.is_pinned(a).unwrap());
+    assert_eq!(store.trashed().unwrap()[0].0.id, b);
+    assert_eq!(store.pinned_pages().unwrap(), [A.0]);
+    assert!(
+        store
+            .find("GET", &format!("{}css", B.0))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Control: the old log alone.
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _) = setup(dir.path());
+    remove_index(dir.path());
+    let store = Store::open_with(dir.path(), opts()).unwrap();
+    assert!(!store.is_pinned(a).unwrap());
+    assert!(store.trashed().unwrap().is_empty());
+    assert!(store.pinned_pages().unwrap().is_empty());
 }
 
 #[test]

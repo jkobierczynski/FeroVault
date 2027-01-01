@@ -12,53 +12,89 @@
 //! - Replay notes when a page was last viewed; cleanup removes the least
 //!   recently viewed captures last.
 //!
-//! These marks live in the index only. An index rebuild forgets them: the
-//! trash comes back as normal captures, and pins are lost.
+//! Pins and the trash are kept in the index and in the capture log, in
+//! the same order as captures (index first, then the log), so an index
+//! rebuild keeps them. Views are kept in the index only; a rebuild
+//! forgets them. A page pin is logged as a hash of its URL: a rebuild
+//! restores it only while a capture of the page is left to name it.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 
-use crate::{CaptureId, CaptureInfo, Deleted, Error, Result, Store, index};
+use crate::log::{Record, page_key};
+use crate::{CaptureId, CaptureInfo, Deleted, Error, FailPoint, Result, Store, index};
 
 impl Store {
-    fn mark(&self, id: CaptureId, set: &str, value: Option<i64>) -> Result<()> {
-        let db = self.inner.db();
-        if index::capture(&db, id)?.is_none() {
-            return Err(Error::CaptureNotFound(id));
+    /// Change pins or trash in the index and the capture log, the same
+    /// way a delete is written.
+    fn logged(
+        &self,
+        rec: Record,
+        change: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let inner = &self.inner;
+        inner.fail.check(FailPoint::Poisoned)?;
+        let mut db = inner.db();
+        let mut log = inner.log.lock().expect("log lock");
+        let Some(lg) = log.as_mut() else {
+            return Err(crate::log_broken());
+        };
+        let tx = db.transaction()?;
+        change(&tx)?;
+        index::log_next(&tx, rec)?;
+        inner.fail.check(FailPoint::MarkBeforeCommit)?;
+        tx.commit()?;
+        inner.fail.check(FailPoint::MarkAfterCommit)?;
+        if let Err(e) = lg.append(rec, &inner.fail) {
+            *log = None;
+            return Err(e);
         }
-        db.execute("INSERT OR IGNORE INTO marks (capture) VALUES (?1)", [id])?;
-        db.execute(
-            &format!("UPDATE marks SET {set} = ?2 WHERE capture = ?1"),
-            params![id, value],
-        )?;
         Ok(())
+    }
+
+    fn mark(&self, id: CaptureId, set: &str, value: Option<i64>, rec: Record) -> Result<()> {
+        self.logged(rec, |tx| {
+            if index::capture(tx, id)?.is_none() {
+                return Err(Error::CaptureNotFound(id));
+            }
+            tx.execute("INSERT OR IGNORE INTO marks (capture) VALUES (?1)", [id])?;
+            tx.execute(
+                &format!("UPDATE marks SET {set} = ?2 WHERE capture = ?1"),
+                params![id, value],
+            )?;
+            Ok(())
+        })
     }
 
     /// Pin a capture: cleanup never removes it.
     pub fn pin(&self, id: CaptureId) -> Result<()> {
-        self.mark(id, "pinned", Some(1))
+        self.mark(id, "pinned", Some(1), Record::Pin { id })
     }
 
     /// Remove a capture's pin.
     pub fn unpin(&self, id: CaptureId) -> Result<()> {
-        self.mark(id, "pinned", Some(0))
+        self.mark(id, "pinned", Some(0), Record::Unpin { id })
     }
 
     /// Pin a page: cleanup never removes any capture of it, also later
     /// ones.
     pub fn pin_page(&self, page_url: &str) -> Result<()> {
-        self.inner.db().execute(
-            "INSERT OR IGNORE INTO page_pins (page_url) VALUES (?1)",
-            [page_url],
-        )?;
-        Ok(())
+        let page = page_key(page_url);
+        self.logged(Record::PinPage { page }, |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO page_pins (page_url) VALUES (?1)",
+                [page_url],
+            )?;
+            Ok(())
+        })
     }
 
     /// Remove a page's pin.
     pub fn unpin_page(&self, page_url: &str) -> Result<()> {
-        self.inner
-            .db()
-            .execute("DELETE FROM page_pins WHERE page_url = ?1", [page_url])?;
-        Ok(())
+        let page = page_key(page_url);
+        self.logged(Record::UnpinPage { page }, |tx| {
+            tx.execute("DELETE FROM page_pins WHERE page_url = ?1", [page_url])?;
+            Ok(())
+        })
     }
 
     /// Pinned pages.
@@ -88,14 +124,14 @@ impl Store {
 
     /// A manual deletion: move the capture to the trash at `at_ms`.
     pub fn trash(&self, id: CaptureId, at_ms: i64) -> Result<()> {
-        self.mark(id, "trashed_at", Some(at_ms))?;
+        self.mark(id, "trashed_at", Some(at_ms), Record::Trash { id, at_ms })?;
         self.inner.hidden.write().expect("hidden lock").insert(id);
         Ok(())
     }
 
     /// Take a capture out of the trash.
     pub fn restore(&self, id: CaptureId) -> Result<()> {
-        self.mark(id, "trashed_at", None)?;
+        self.mark(id, "trashed_at", None, Record::Restore { id })?;
         self.inner.hidden.write().expect("hidden lock").remove(&id);
         Ok(())
     }

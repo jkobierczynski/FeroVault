@@ -339,7 +339,7 @@ items = 50
 
 - **Blobs.** Response bodies, named by their BLAKE3 hash and compressed with zstd where that helps. Small files are packed together to avoid millions of tiny files. A large body is spooled to a temporary file while it arrives, then renamed into place, or compressed into place if a 1 MB sample shows zstd saves at least 10%.
 - **Manifests.** One record per capture: URLs, headers, times, rule, and the hashes it needs. Manifests are stored as blobs too, so the index can be rebuilt from them.
-- **Capture log.** An append-only file lists every capture added and deleted. Manifests alone cannot say which captures are live, because a deleted capture's manifest can stay in a pack file until compaction. A rebuild replays the log, then reads the manifests.
+- **Capture log.** An append-only file lists every capture added and deleted, and every pin and trash change. Manifests alone cannot say which captures are live, because a deleted capture's manifest can stay in a pack file until compaction. A rebuild replays the log, then reads the manifests.
 - **Index.** SQLite for URLs, captures, rules and jobs, plus a full-text search index.
 
 WARC is the standard archive format, but deleting one page from a WARC file means rewriting the file. Because space management is a core requirement, WARC and its packaged form WACZ are used for import and export only. For export, [Wacksy](https://blogs.bodleian.ox.ac.uk/archivesandmanuscripts/2025/12/17/introducing-wacksy-a-library-for-writing-wacz-collections/) writes WACZ from Rust. Its authors call it experimental, so exports need checking against a second tool.
@@ -381,7 +381,7 @@ How a cleanup run works:
 - **Space.** A quota counts the stored bytes of every blob its captures need, each blob once, including the trash. A removal frees the blobs no other capture needs.
 - **Full.** A quota still at 95% after a run is full: only pinned, first and latest captures are left. Its recording pauses until a later run finds room. The recorder then refuses new captures in that rule, collection or the whole server.
 - **Trash and replay.** Replay does not use a capture in the trash, or one that was deleted. Opening a page from the archive notes the view.
-- **Where the marks live.** Pins, the trash and the last views are kept in the index. An index rebuild forgets them: the trash comes back as normal captures, and pins are lost. Whether they should also go into the capture log is an open decision.
+- **Where the marks live.** Pins and the trash are kept in the index and in the capture log, so an index rebuild keeps them. A page pin is logged as a hash of its URL, so a rebuild can restore it only while a capture of the page is left. The last views are kept in the index only; a rebuild forgets them, and cleanup then goes by capture time.
 
 ## Native admin console
 

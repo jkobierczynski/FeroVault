@@ -12,7 +12,7 @@
 //! <root>/blobs/ab/<hash>     loose blobs (at least `pack_threshold` bytes stored)
 //! <root>/blobs/spool/       bodies being streamed in ([`Spool`]), temporary
 //! <root>/packs/<id>.pack     small blobs, appended
-//! <root>/captures.log        every capture added and deleted
+//! <root>/captures.log        every capture added and deleted, pins and trash
 //! ```
 //!
 //! # Write order
@@ -371,7 +371,14 @@ impl Store {
                             .into(),
                     ));
                 }
-                log::rewrite(root, 1, &BTreeMap::new(), None, &Fail::default())?;
+                log::rewrite(
+                    root,
+                    1,
+                    &BTreeMap::new(),
+                    &log::Marks::default(),
+                    None,
+                    &Fail::default(),
+                )?;
                 rebuild::rebuild(root)?;
             }
             index::open(&index_path)?
@@ -642,9 +649,14 @@ impl Store {
                             replay.generation, replay.records, state.generation, state.seq
                         ));
                     }
-                    if replay.live != index::live(&db)? {
+                    let live = index::live(&db)?;
+                    if replay.live != live {
                         r.problems
                             .push("capture log and index list different captures".into());
+                    }
+                    if replay.marks.of_live(&live) != index::marks(&db)?.of_live(&live) {
+                        r.problems
+                            .push("capture log and index have different pins or trash".into());
                     }
                 }
                 Err(e) => r.problems.push(format!("capture log: {e}")),
@@ -972,7 +984,14 @@ fn reconcile_log(root: &Path, db: &Connection, fail: &Fail) -> Result<()> {
         // A store from before the log existed, or a lost log.
         let live = index::live(db)?;
         let generation = st.generation + 1;
-        let seq = log::rewrite(root, generation, &live, index::max_id(db)?, fail)?;
+        let seq = log::rewrite(
+            root,
+            generation,
+            &live,
+            &index::marks(db)?,
+            index::max_id(db)?,
+            fail,
+        )?;
         return index::set_log_state(
             db,
             index::LogState {
@@ -1012,9 +1031,36 @@ fn reconcile_log(root: &Path, db: &Connection, fail: &Fail) -> Result<()> {
             replay.records, st.seq
         )));
     }
-    if replay.live != index::live(db)? {
+    let live = index::live(db)?;
+    if replay.live != live {
         return Err(Error::Corrupt(
             "capture log and index list different captures; use Store::rebuild_index".into(),
+        ));
+    }
+    if replay.version < 2 {
+        // A version-1 log cannot hold pins or the trash: write it again as
+        // version 2 with what the index has, before anything is appended.
+        let generation = st.generation + 1;
+        let seq = log::rewrite(
+            root,
+            generation,
+            &live,
+            &index::marks(db)?,
+            index::max_id(db)?,
+            fail,
+        )?;
+        return index::set_log_state(
+            db,
+            index::LogState {
+                generation,
+                seq,
+                pending: None,
+            },
+        );
+    }
+    if replay.marks.of_live(&live) != index::marks(db)?.of_live(&live) {
+        return Err(Error::Corrupt(
+            "capture log and index have different pins or trash; use Store::rebuild_index".into(),
         ));
     }
     Ok(())
@@ -1106,6 +1152,10 @@ pub(crate) enum FailPoint {
     DeleteAfterCommit,
     /// Deletion in the capture log, files not yet removed.
     DeleteAfterLog,
+    /// A pin or trash change built, not committed.
+    MarkBeforeCommit,
+    /// A pin or trash change committed, not yet in the capture log.
+    MarkAfterCommit,
     /// Capture committed and in the capture log.
     AfterLog,
     /// Appending to the capture log (the crash tears the write).
