@@ -669,6 +669,27 @@ version = "0.0.0"
 [[package]]
 name = "ferovault-crawler"
 version = "0.0.0"
+dependencies = [
+ "bytes",
+ "ferovault-ca",
+ "ferovault-proxy",
+ "ferovault-rules",
+ "ferovault-store",
+ "ferovault-urlnorm",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rusqlite",
+ "rustls",
+ "scraper",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+]
 
 [[package]]
 name = "ferovault-proxy"

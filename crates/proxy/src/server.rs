@@ -166,6 +166,7 @@ impl RunningProxy {
                 ..Default::default()
             },
             misses: Default::default(),
+            crawler_token: new_token(),
         });
         let (stop, stopped) = oneshot::channel::<()>();
         let proxy = Proxy::builder()
@@ -249,6 +250,12 @@ impl RunningProxy {
         self.recorder.written()
     }
 
+    /// The token the crawler sends in `x-ferovault-crawler`. A new one is
+    /// made at every start.
+    pub fn crawler_token(&self) -> &str {
+        &self.shared.crawler_token
+    }
+
     /// Pages not written because their rule's criteria do not keep them.
     pub fn captures_rejected(&self) -> u64 {
         self.recorder.rejected()
@@ -274,4 +281,14 @@ impl RunningProxy {
         self.ticker.abort();
         self.recorder.flush(Duration::from_secs(5)).await;
     }
+}
+
+/// 128 random bits as hex.
+fn new_token() -> String {
+    use aws_lc_rs::rand::SecureRandom;
+    let mut b = [0u8; 16];
+    aws_lc_rs::rand::SystemRandom::new()
+        .fill(&mut b)
+        .expect("system random");
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }

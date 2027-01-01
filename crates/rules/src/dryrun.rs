@@ -241,7 +241,11 @@ fn sample_crawl(
     budget: usize,
 ) -> Sample {
     let spec = set.rule(id);
-    let max_depth = spec.crawl.as_ref().and_then(|c| c.depth).unwrap_or(2);
+    let max_depth = spec
+        .crawl
+        .as_ref()
+        .and_then(|c| c.depth)
+        .unwrap_or(crate::schema::DEFAULT_DEPTH);
     let mut queue = VecDeque::new();
     let mut found = HashSet::new();
     for u in starts {

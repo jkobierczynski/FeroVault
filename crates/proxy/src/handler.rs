@@ -61,6 +61,8 @@ pub(crate) struct Shared {
     pub index: Arc<ReplayIndex>,
     pub mode: RwLock<Mode>,
     pub counters: Counters,
+    /// The crawler's token for this run (see [`CRAWLER_HEADER`]).
+    pub crawler_token: String,
     /// The last missed URLs, newest last.
     pub misses: std::sync::Mutex<std::collections::VecDeque<String>>,
 }
@@ -91,6 +93,10 @@ pub(crate) struct Handler {
     pending: Option<Arc<std::sync::Mutex<Option<Pending>>>>,
     /// Live with fallback: the archived answer, if there is one.
     fallback: Option<Arc<Fallback>>,
+    /// The crawler asked for this request not to be recorded.
+    no_record: bool,
+    /// The request came from the crawler.
+    crawler: bool,
 }
 
 struct Fallback {
@@ -111,6 +117,8 @@ struct Pending {
     content_type: Option<String>,
     body: Option<oneshot::Receiver<Copied>>,
     rule: RuleId,
+    /// Sent by the crawler (with its token).
+    crawler: bool,
 }
 
 impl Handler {
@@ -120,8 +128,29 @@ impl Handler {
             target: String::new(),
             pending: None,
             fallback: None,
+            no_record: false,
+            crawler: false,
         }
     }
+}
+
+/// The header the crawler sends: `<token>`, or `<token> no-record` for
+/// requests that must not be archived (robots.txt, dry-run samples). It is
+/// removed before the request goes anywhere. A wrong token is ignored.
+pub const CRAWLER_HEADER: &str = "x-ferovault-crawler";
+
+/// Remove the crawler header. Returns (from the crawler, no-record).
+fn take_crawler_header(h: &mut HeaderMap, token: &str) -> (bool, bool) {
+    let (mut crawler, mut no_record) = (false, false);
+    for v in h.get_all(CRAWLER_HEADER) {
+        let mut parts = v.to_str().unwrap_or("").split_ascii_whitespace();
+        if parts.next() == Some(token) {
+            crawler = true;
+            no_record |= parts.any(|p| p == "no-record");
+        }
+    }
+    h.remove(CRAWLER_HEADER);
+    (crawler, no_record)
 }
 
 fn now_ms() -> i64 {
@@ -303,6 +332,7 @@ impl Handler {
             logged_in,
             is_document: is_document(&parts.method, &parts.headers),
             rule,
+            crawler: self.crawler,
             referer,
             content_type: header_str(&parts.headers, "content-type").map(str::to_owned),
             body: rx,
@@ -324,7 +354,7 @@ impl Handler {
                 .upstream
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let rule = if self.shared.mode().records() {
+        let rule = if self.shared.mode().records() && !self.no_record {
             self.shared.config.records(url)
         } else {
             None
@@ -341,12 +371,14 @@ impl HttpHandler for Handler {
     async fn handle_request(
         &mut self,
         _ctx: &HttpContext,
-        req: Request<Body>,
+        mut req: Request<Body>,
     ) -> RequestOrResponse {
         let mode = self.shared.mode();
         if req.method() == Method::CONNECT {
             return req.into();
         }
+        (self.crawler, self.no_record) =
+            take_crawler_header(req.headers_mut(), &self.shared.crawler_token);
         let url = absolute_url(&req).and_then(|u| canonical(&u).ok());
         let Some(url) = url else {
             if mode.is_offline() {
@@ -421,6 +453,11 @@ impl HttpHandler for Handler {
         else {
             return res;
         };
+        // The crawler backs off and asks again; its 429 and 503 answers
+        // are not pages.
+        if p.crawler && matches!(res.status().as_u16(), 429 | 503) {
+            return res;
+        }
         let cfg = &self.shared.config;
         let recorder = self.shared.recorder.clone();
         let (parts, body) = res.into_parts();

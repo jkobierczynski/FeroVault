@@ -183,7 +183,35 @@ pub struct Crawl {
     /// When to run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Schedule>,
+    /// Obey robots.txt (default true).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub robots: bool,
+    /// Allow hosts on private, loopback and link-local addresses (default
+    /// false).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_network: bool,
 }
+
+impl Default for Crawl {
+    fn default() -> Self {
+        Self {
+            engine: Engine::default(),
+            start: Vec::new(),
+            depth: None,
+            max_pages: None,
+            rate: None,
+            schedule: None,
+            robots: true,
+            private_network: false,
+        }
+    }
+}
+
+/// Link depth when a crawl sets none.
+pub const DEFAULT_DEPTH: u32 = 2;
+
+/// Pages per run when a crawl sets none.
+pub const DEFAULT_MAX_PAGES: u64 = 1000;
 
 /// Crawl engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

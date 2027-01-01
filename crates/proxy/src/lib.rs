@@ -44,9 +44,11 @@ mod tee;
 mod trackers;
 mod upstream;
 
+pub use challenge::decode_prefix;
 pub use challenge::detect as detect_challenge;
 pub use config::{ProxyConfig, Upstream};
 pub use ferovault_rules as rules;
+pub use handler::CRAWLER_HEADER;
 pub use mode::Mode;
 pub use server::{ReplayStats, RunningProxy};
 pub use trackers::{DEFAULT_TRACKERS, Trackers};
