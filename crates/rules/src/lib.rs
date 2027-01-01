@@ -303,6 +303,22 @@ impl RuleSet {
                         );
                     }
                 }
+                let adaptive = cr.schedule.as_ref().is_some_and(|s| s.is_adaptive());
+                if !adaptive && (cr.interval_min.is_some() || cr.interval_max.is_some()) {
+                    p.add(
+                        format!("{at}: crawl"),
+                        "interval_min and interval_max are only used with schedule = \"adaptive\"",
+                    );
+                }
+                let min = cr
+                    .interval_min
+                    .map_or(schema::DEFAULT_INTERVAL_MIN, |s| s.0);
+                let max = cr
+                    .interval_max
+                    .map_or(schema::DEFAULT_INTERVAL_MAX, |s| s.0);
+                if adaptive && min > max {
+                    p.add(format!("{at}: crawl"), "interval_min is above interval_max");
+                }
                 if let Some(s) = &cr.consent_click
                     && let Err(e) = Selector::parse(s)
                 {

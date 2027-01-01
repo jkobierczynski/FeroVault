@@ -19,6 +19,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+jiff = "1.2"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 scraper = "0.29"

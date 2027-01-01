@@ -234,6 +234,9 @@ private_network = true"#,
             robots_skipped: 1,
             private_refused: 0,
             chromium_pages: 0,
+            // Pages answered 2xx are compared: not /gone (404) or /moved (301).
+            changed: 7,
+            unchanged: 0,
             stopped: false,
         }
     );

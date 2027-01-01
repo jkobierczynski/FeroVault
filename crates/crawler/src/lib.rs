@@ -26,17 +26,21 @@
 //! - Hosts on private, loopback or link-local addresses are refused unless
 //!   the rule says `private_network = true`.
 //!
+//! The [`scheduler`] runs rules with a `schedule`, on time across restarts.
+//!
 //! The queue is in SQLite. After a restart, [`Crawler::unfinished`] lists
 //! the jobs to resume with [`Crawler::run`]. What was fetched is not
 //! fetched again.
 
 mod chromium;
+pub mod cron;
 mod fetch;
 mod links;
 mod private;
 mod queue;
 pub mod robots;
 mod sampler;
+pub mod scheduler;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -101,6 +105,11 @@ pub struct Report {
     pub private_refused: u64,
     /// Pages loaded in Chromium (also counted in `pages`).
     pub chromium_pages: u64,
+    /// Pages whose body is new or differs from the last run of the rule.
+    pub changed: u64,
+    /// Pages whose body is the same as last run. Pages loaded in Chromium
+    /// only are in neither count.
+    pub unchanged: u64,
     /// The run stopped because it was asked to, not because it finished.
     pub stopped: bool,
 }
@@ -479,6 +488,33 @@ impl Crawler {
         Ok(())
     }
 
+    /// Compare a page's body with the last run's (a hash per rule and URL),
+    /// for the scheduler's adaptive intervals.
+    fn note_change(
+        &self,
+        s: &Step<'_>,
+        body: Option<&[u8]>,
+        report: &mut Report,
+    ) -> Result<(), Error> {
+        let Some(body) = body else {
+            return Ok(());
+        };
+        let Ok(u) = canonical(&s.it.url) else {
+            return Ok(());
+        };
+        let (k, _) = key(&u, &self.params);
+        let h = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body);
+        if self
+            .queue
+            .page_changed(&self.rules.rule(s.rule).name, &k, h.as_ref())?
+        {
+            report.changed += 1;
+        } else {
+            report.unchanged += 1;
+        }
+        Ok(())
+    }
+
     /// Queue the links of a page one level deeper.
     fn follow(&self, s: &Step<'_>, links: &[String]) -> Result<(), Error> {
         if s.it.depth >= s.limits.depth {
@@ -588,9 +624,13 @@ impl Crawler {
             .header("content-type")
             .is_some_and(|c| c.to_ascii_lowercase().contains("html"));
         if !page || !is_html || r.status >= 400 {
+            if page && r.status < 300 {
+                self.note_change(s, r.body.as_deref(), report)?;
+            }
             self.queue.set(it.id, "done", Some(&note))?;
             return Ok(());
         }
+        self.note_change(s, r.body.as_deref(), report)?;
         let html = String::from_utf8_lossy(r.body.as_deref().unwrap_or(&[])).into_owned();
         // Automatic engine: a page with little text but scripts is loaded
         // again in Chromium. Both loads land in the same capture, and the
