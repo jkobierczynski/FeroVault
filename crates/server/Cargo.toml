@@ -11,3 +11,27 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+aws-lc-rs = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+ferovault-api = { path = "../api" }
+ferovault-ca = { path = "../ca" }
+ferovault-proxy = { path = "../proxy" }
+ferovault-rules = { path = "../rules" }
+ferovault-store = { path = "../store" }
+ferovault-urlnorm = { path = "../urlnorm" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+
+[dev-dependencies]
+ferovault-store = { path = "../store" }
+serde_json = "1"
+tempfile = "3"

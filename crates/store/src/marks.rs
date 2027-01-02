@@ -129,6 +129,20 @@ impl Store {
         Ok(())
     }
 
+    /// When a capture went to the trash, if it is there.
+    pub fn trashed_at(&self, id: CaptureId) -> Result<Option<i64>> {
+        let db = self.inner.db();
+        index::capture(&db, id)?.ok_or(Error::CaptureNotFound(id))?;
+        Ok(db
+            .query_row(
+                "SELECT trashed_at FROM marks WHERE capture = ?1",
+                [id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Take a capture out of the trash.
     pub fn restore(&self, id: CaptureId) -> Result<()> {
         self.mark(id, "trashed_at", None, Record::Restore { id })?;

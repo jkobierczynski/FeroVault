@@ -327,6 +327,28 @@ pub(crate) fn listed(db: &Connection) -> Result<Vec<CaptureInfo>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// One page of captures outside the trash, newest first: ids below
+/// `before`, page URLs starting with `prefix`.
+pub(crate) fn listed_page(
+    db: &Connection,
+    before: Option<CaptureId>,
+    prefix: Option<&str>,
+    limit: usize,
+) -> Result<Vec<CaptureInfo>> {
+    let mut st = db.prepare(
+        "SELECT id, manifest, page_url, captured_at FROM captures
+         WHERE id < ?1
+           AND (?2 IS NULL OR substr(page_url, 1, length(?2)) = ?2)
+           AND id NOT IN (SELECT capture FROM marks WHERE trashed_at IS NOT NULL)
+         ORDER BY id DESC LIMIT ?3",
+    )?;
+    let rows = st.query_map(
+        params![before.unwrap_or(i64::MAX), prefix, limit as i64],
+        capture_row,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Every capture, in the trash or not.
 pub(crate) fn captures(db: &Connection) -> Result<Vec<CaptureInfo>> {
     let mut st =

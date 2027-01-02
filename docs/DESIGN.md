@@ -447,6 +447,39 @@ An intercepting proxy that stores browsing data is a high-value target, so the d
 
 For a server on the public internet, reach both ports through WireGuard or another VPN. The proxy refuses to listen on a public address without authentication, because an open proxy is found and abused quickly.
 
+Until pairing exists, the admin API is plain HTTP on a loopback address only, and every request needs the local admin token: a random secret in the file `admin.token` in the data folder. Whoever can read the data folder (the service account, root, an administrator) can use the API. A web page cannot: the API refuses requests with an `Origin` header and requests whose `Host` is not its own loopback address, which stops DNS rebinding. HTTPS with a key per device replaces this with pairing.
+
+### Server config and service
+
+The server reads one TOML config file. Its checks refuse an admin API address that is not loopback, a proxy address that is not loopback or private (RFC 1918, shared, link-local, IPv6 unique-local; `0.0.0.0` means every interface and is refused), and a CA secret inside the data folder.
+
+```toml
+data_dir = "/var/lib/ferovault"
+ca_secret = "/var/lib/ferovault-secret/ca.secret"
+rules = "/etc/ferovault/rules.toml"
+never_intercept = ["bank.example", "*.health.example"]
+
+[proxy]
+listen = "127.0.0.1:8080"
+start = true
+mode = "live"
+
+[api]
+listen = "127.0.0.1:8737"
+```
+
+`ferovault-server service install` writes a default config if there is none, registers the service and starts it. `service uninstall`, `start`, `stop` and `status` do the rest; uninstalling keeps the config and the data.
+
+| System | Service | Runs as | Config and data |
+| --- | --- | --- | --- |
+| Linux | systemd unit `ferovault` | A dynamic user made for the service; the rest of the system is read only, home folders and `/tmp` are hidden | `/etc/ferovault/ferovault.toml`; data in `/var/lib/ferovault`, the CA secret in `/var/lib/ferovault-secret` (both state directories, mode 0700) |
+| macOS | Launch daemon `org.ferovault.server` | root | `/Library/Application Support/FeroVault/`, with `data` and `secret` |
+| Windows | Service `FeroVault`, automatic start | LocalSystem | `C:\ProgramData\FeroVault\`, with `data` and `secret` limited to SYSTEM and Administrators |
+
+With `--user`, Linux and macOS run the server as a user service (a systemd user unit, a launch agent) with the config and data in the user's folders.
+
+The proxy can be stopped and started through the API while the API stays up. If the proxy's port is taken at start, the server logs it and keeps the API up. A mode set through the API lasts until the server stops; the config's `mode` applies at the next start.
+
 ### Interception
 
 - The certificate authority is generated on the server at installation, and its private key never leaves that server.
