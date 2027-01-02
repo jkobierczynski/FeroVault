@@ -11,7 +11,9 @@
 
 pub mod app;
 pub mod config;
+pub mod devices;
 pub mod http;
+pub mod remote;
 pub mod service;
 pub mod token;
 
@@ -79,12 +81,37 @@ pub async fn run(
     if start && let Err(e) = server.start_proxy().await {
         tracing::error!(error = %e, "the proxy did not start; start it through the API");
     }
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = stop_tx.send(true);
+    });
+    let remote = match server.config().api.remote {
+        Some(addr) => {
+            let l = TcpListener::bind(addr)
+                .await
+                .map_err(|e| Error::Bind(addr.to_string(), e))?;
+            tracing::info!(addr = %addr, "remote door listening (HTTPS, paired devices)");
+            Some(tokio::spawn(remote::serve(server.clone(), l, stop.clone())))
+        }
+        None => None,
+    };
     let watch = tokio::spawn(watch_space(server.clone()));
     tracing::info!(addr = %api_addr, "admin API listening");
-    axum::serve(listener, http::router(server.clone()))
-        .with_graceful_shutdown(shutdown)
+    let mut local_stop = stop.clone();
+    axum::serve(listener, http::router(server.clone(), http::Door::Local))
+        .with_graceful_shutdown(async move {
+            let _ = local_stop.wait_for(|v| *v).await;
+        })
         .await
         .map_err(|e| Error::Io(PathBuf::from("admin API"), e))?;
+    if let Some(r) = remote {
+        match r.await {
+            Ok(Err(e)) => tracing::error!(error = %e, "the remote door failed"),
+            Err(e) => tracing::error!(error = %e, "the remote door failed"),
+            Ok(Ok(())) => {}
+        }
+    }
     watch.abort();
     server.stop_proxy().await;
     tracing::info!("server stopped");

@@ -23,8 +23,13 @@
 //! mode = "live"
 //!
 //! [api]
-//! # Loopback only until pairing exists (step 1i).
+//! # The local door: plain HTTP with the admin token; loopback only.
 //! listen = "127.0.0.1:8737"
+//! # The remote door for paired devices: HTTPS on a private address.
+//! # Off without this line.
+//! remote = "192.168.1.10:8738"
+//! # Host names the remote door's certificate also names.
+//! names = ["vault.lan"]
 //!
 //! [store]
 //! # Free space to leave on the data folder's volume: recording stops
@@ -146,15 +151,24 @@ impl Default for ProxySection {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiSection {
-    /// Where the admin API listens. Loopback only until step 1i.
+    /// The local door: plain HTTP with the admin token, loopback only.
     #[serde(default = "default_api")]
     pub listen: SocketAddr,
+    /// The remote door for paired devices: HTTPS on a loopback or private
+    /// address. Off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<SocketAddr>,
+    /// Host names the remote door's certificate names, besides its address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
 }
 
 impl Default for ApiSection {
     fn default() -> Self {
         Self {
             listen: default_api(),
+            remote: None,
+            names: Vec::new(),
         }
     }
 }
@@ -323,8 +337,8 @@ impl Config {
         }
         if !self.api.listen.ip().is_loopback() {
             p.push(format!(
-                "api.listen {} is not a loopback address; the admin API listens \
-                 on loopback only until device pairing exists",
+                "api.listen {} is not a loopback address; the local door listens \
+                 on loopback only (paired devices use api.remote)",
                 self.api.listen
             ));
         }
@@ -337,6 +351,29 @@ impl Config {
         }
         if let Err(e) = self.store.reserve() {
             p.push(e);
+        }
+        if let Some(r) = self.api.remote {
+            if !is_local(r.ip()) {
+                p.push(format!(
+                    "api.remote {r} is not a loopback or private address; reach a \
+                     server on the internet through a VPN"
+                ));
+            }
+            if r == self.api.listen || r == self.proxy.listen {
+                p.push(format!("api.remote {r} is also api.listen or proxy.listen"));
+            }
+        } else if !self.api.names.is_empty() {
+            p.push("api.names needs api.remote".into());
+        }
+        for n in &self.api.names {
+            let ok = !n.is_empty()
+                && n.len() <= 253
+                && n.split('.').all(|l| {
+                    !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                });
+            if !ok {
+                p.push(format!("api.names {n:?} is not a host name"));
+            }
         }
         if self.proxy.listen == self.api.listen {
             p.push("proxy.listen and api.listen are the same address".into());
@@ -473,6 +510,19 @@ mod tests {
                 .contains("absolute")
         );
         assert!(Config::parse(&format!("{}nope = 1\n", base())).is_err());
+        for (api, ok) in [
+            ("remote = '192.168.1.10:8738'\nnames = ['vault.lan']", true),
+            ("remote = '127.0.0.1:8738'", true),
+            ("remote = '[fd00::1]:8738'", true),
+            ("remote = '0.0.0.0:8738'", false),
+            ("remote = '203.0.113.5:8738'", false),
+            ("remote = '127.0.0.1:8737'", false),
+            ("names = ['vault.lan']", false),
+            ("remote = '10.0.0.1:1'\nnames = ['bad name']", false),
+        ] {
+            let c = Config::parse(&format!("{}[api]\n{api}\n", base()));
+            assert_eq!(c.is_ok(), ok, "{api}: {c:?}");
+        }
         for (r, ok) in [
             ("5%", true),
             ("20GB", true),

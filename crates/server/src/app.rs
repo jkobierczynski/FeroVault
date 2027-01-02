@@ -22,6 +22,18 @@ use crate::{Error, Result};
 
 /// The CA's name in certificate stores.
 const CA_LABEL: &str = "FeroVault";
+/// The admin CA's name.
+const ADMIN_CA_LABEL: &str = "FeroVault admin";
+
+/// The admin CA: `<data>/admin/ca/`, its secret `admin-ca.secret` next to
+/// the interception CA's secret (outside the data folder).
+pub fn admin_ca_files(config: &Config) -> CaFiles {
+    let secret = config
+        .ca_secret
+        .parent()
+        .map_or_else(|| "admin-ca.secret".into(), |d| d.join("admin-ca.secret"));
+    CaFiles::new(config.data_dir.join("admin"), secret)
+}
 
 /// The server's state, shared by the API handlers.
 pub struct Server {
@@ -36,6 +48,10 @@ pub struct Server {
     mode: Mutex<Mode>,
     started: Instant,
     token: String,
+    devices: crate::devices::Devices,
+    admin_ca: Authority,
+    /// The remote door's certificate and its SHA-256, when the door is on.
+    remote_cert: Option<(Arc<ferovault_ca::admin::ServerCert>, [u8; 32])>,
 }
 
 impl Server {
@@ -85,6 +101,32 @@ impl Server {
             ..ProxyConfig::default()
         };
         let token = crate::token::ensure(&config.data_dir.join(api::TOKEN_FILE))?;
+        let devices = crate::devices::Devices::open(&config.data_dir)?;
+        let admin_files = admin_ca_files(&config);
+        let admin_ca = match Authority::load(&admin_files) {
+            Err(ferovault_ca::Error::Missing(_)) => {
+                tracing::info!(dir = %admin_files.dir().display(), "creating the admin CA");
+                Authority::create(&admin_files, ADMIN_CA_LABEL)?
+            }
+            r => r?,
+        };
+        let remote_cert = match config.api.remote {
+            Some(addr) => {
+                let mut names = vec![addr.ip().to_string()];
+                if addr.ip().is_loopback() {
+                    names.push("localhost".into());
+                }
+                names.extend(config.api.names.iter().cloned());
+                let c = admin_ca.server_cert(
+                    &names,
+                    time::OffsetDateTime::now_utc(),
+                    time::Duration::days(397),
+                )?;
+                let fp = ferovault_pairing::sha256(&c.chain[0]);
+                Some((Arc::new(c), fp))
+            }
+            None => None,
+        };
         Ok(Arc::new(Self {
             config,
             store,
@@ -95,7 +137,26 @@ impl Server {
             mode: Mutex::new(mode),
             started: Instant::now(),
             token,
+            devices,
+            admin_ca,
+            remote_cert,
         }))
+    }
+
+    /// Paired devices, the pairing code and the audit log.
+    pub fn devices(&self) -> &crate::devices::Devices {
+        &self.devices
+    }
+
+    /// The admin CA, which signs device certificates and the remote door's
+    /// certificate.
+    pub fn admin_ca(&self) -> &Authority {
+        &self.admin_ca
+    }
+
+    /// The remote door's certificate and its SHA-256, when the door is on.
+    pub fn remote_cert(&self) -> Option<&(Arc<ferovault_ca::admin::ServerCert>, [u8; 32])> {
+        self.remote_cert.as_ref()
     }
 
     /// The config the server runs with.

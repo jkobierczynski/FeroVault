@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Jurgen Kobierczynski
 
 //! The local admin token: a random secret in the data folder that every
-//! API request must carry until device pairing exists (step 1i). Whoever
-//! can read the data folder (the service account, root, an administrator)
-//! can use the API; a web page cannot.
+//! request on the local door must carry. Whoever can read the data folder
+//! (the service account, root, an administrator) can use that door; a web
+//! page cannot. Paired devices use the remote door instead.
 
 use std::fs;
 use std::io::Write;
