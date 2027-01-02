@@ -34,7 +34,15 @@ fn free_port() -> u16 {
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let p = 10_000 + (start + n) % 10_000;
-        if TcpListener::bind(("127.0.0.1", p)).is_ok() {
+        // Free to bind, and nobody answers on it (a listener on another
+        // address of the same port would still take our connections).
+        if TcpListener::bind(("127.0.0.1", p)).is_ok()
+            && std::net::TcpStream::connect_timeout(
+                &SocketAddr::from(([127, 0, 0, 1], p)),
+                Duration::from_millis(200),
+            )
+            .is_err()
+        {
             return p;
         }
     }
@@ -90,11 +98,20 @@ fn start(w: &World) -> Running {
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
-    let r = Running(child);
+    let mut r = Running(child);
     let until = Instant::now() + Duration::from_secs(60);
-    while std::net::TcpStream::connect(w.api).is_err()
-        || std::net::TcpStream::connect(w.remote).is_err()
-    {
+    // Our server answers only after it wrote the admin token; a port that
+    // answers before that is someone else's.
+    loop {
+        if let Some(st) = r.0.try_wait().unwrap() {
+            panic!("the server exited: {st}");
+        }
+        let up = std::net::TcpStream::connect(w.api).is_ok()
+            && std::net::TcpStream::connect(w.remote).is_ok()
+            && w.data.join("admin.token").exists();
+        if up {
+            break;
+        }
         assert!(Instant::now() < until, "the API did not come up");
         std::thread::sleep(Duration::from_millis(50));
     }
