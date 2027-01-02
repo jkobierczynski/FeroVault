@@ -113,6 +113,13 @@ jobs:
         timeout-minutes: 15
         run: ci/replay-e2e.sh
 
+      # Step 1g: a store on a 64 MiB loop-mounted volume stops recording
+      # at its free-space reserve and starts again after gc.
+      - name: free-space reserve on a small volume
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: ci/reserve-e2e.sh
+
       # Step 1h: install the server as a real service (systemd, launchd,
       # Windows service), stop and start the proxy through the admin API
       # while the API stays up, then uninstall.

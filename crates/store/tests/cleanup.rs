@@ -18,6 +18,7 @@ fn opts() -> StoreOptions {
     StoreOptions {
         pack_threshold: 1024,
         pack_max: 8192,
+        ..StoreOptions::default()
     }
 }
 

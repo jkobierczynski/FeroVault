@@ -47,6 +47,7 @@ mod manifest;
 mod marks;
 mod read;
 mod rebuild;
+pub mod space;
 mod spool;
 
 #[cfg(test)]
@@ -100,6 +101,15 @@ pub enum Error {
     /// found nothing more it may remove.
     #[error("recording paused: the {0} quota is full")]
     Paused(cleanup::Scope),
+    /// Recording is stopped: writing would leave less than the free-space
+    /// reserve on the volume.
+    #[error("recording stopped: {free} bytes free, the reserve is {reserve} bytes")]
+    Reserve {
+        /// Available bytes.
+        free: u64,
+        /// The reserve.
+        reserve: u64,
+    },
     /// Stored data is damaged or inconsistent.
     #[error("corrupt store: {0}")]
     Corrupt(String),
@@ -116,13 +126,29 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub type CaptureId = i64;
 
 /// Tuning for a store.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StoreOptions {
     /// Blobs with at least this many stored bytes get their own file;
     /// smaller ones go into pack files.
     pub pack_threshold: usize,
     /// A pack file is closed for appends once it reaches this size.
     pub pack_max: u64,
+    /// Free space to leave on the volume (see [`space`]). Off by default.
+    pub reserve: space::Reserve,
+    /// How free space is measured; the operating system's answer when
+    /// None. Tests give a stand-in.
+    pub probe: Option<space::Probe>,
+}
+
+impl std::fmt::Debug for StoreOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreOptions")
+            .field("pack_threshold", &self.pack_threshold)
+            .field("pack_max", &self.pack_max)
+            .field("reserve", &self.reserve)
+            .field("probe", &self.probe.as_ref().map(|_| "custom"))
+            .finish()
+    }
 }
 
 impl Default for StoreOptions {
@@ -130,6 +156,8 @@ impl Default for StoreOptions {
         Self {
             pack_threshold: 64 * 1024,
             pack_max: 64 * 1024 * 1024,
+            reserve: space::Reserve::Off,
+            probe: None,
         }
     }
 }
@@ -158,6 +186,8 @@ struct Inner {
     paused: Mutex<Vec<cleanup::Scope>>,
     /// Captures replay must not use: in the trash, or deleted since open.
     hidden: std::sync::RwLock<std::collections::HashSet<CaptureId>>,
+    /// The free-space reserve.
+    space: space::Guard,
     _lock: File,
 }
 
@@ -386,6 +416,10 @@ impl Store {
         let pack = recover_packs(root, &db, &opts)?;
         remove_temp_files(&root.join("blobs"))?;
         let log = Log::open(root)?;
+        let guard = space::Guard::new(
+            opts.reserve,
+            opts.probe.clone().unwrap_or_else(space::system_probe),
+        );
         let store = Self {
             inner: Arc::new(Inner {
                 root: root.to_path_buf(),
@@ -399,6 +433,7 @@ impl Store {
                 fail,
                 paused: Mutex::new(Vec::new()),
                 hidden: Default::default(),
+                space: guard,
                 _lock: lock,
             }),
         };
@@ -440,6 +475,19 @@ impl Store {
     /// hold in memory. Store the result with [`Batch::put_spooled`].
     pub fn spool(&self) -> Spool {
         Spool::new(self.inner.clone())
+    }
+
+    /// The free-space reserve: free bytes, the reserve, and whether
+    /// recording may go on. Looks at the volume now.
+    pub fn space(&self) -> Result<space::Space> {
+        self.inner.space.space(&self.inner.root)
+    }
+
+    /// Whether recording may go on. No system call while it may; once the
+    /// reserve stopped it, a look at the volume at most once a second, so
+    /// recording starts again by itself when room is made.
+    pub fn recording(&self) -> bool {
+        self.inner.space.recording(&self.inner.root)
     }
 
     /// Open a blob for reading in pieces (see [`Blob`]). Small blobs are
@@ -811,6 +859,7 @@ impl Batch {
             return Ok(h);
         }
         let enc = codec::encode(data);
+        inner.space.room(&inner.root, enc.data.len() as u64)?;
         self.stage(h, &enc, data.len() as u64)?;
         Ok(h)
     }
@@ -913,6 +962,9 @@ impl Batch {
         ) {
             return Err(Error::Paused(s));
         }
+        // The index and the capture log grow too; a blob already stored
+        // writes nothing new, so this is the last look.
+        self.inner.space.room(&self.inner.root, 64 << 10)?;
         let bytes = manifest.to_bytes()?;
         let mh = self.put(&bytes)?;
         let inner = self.inner.clone();

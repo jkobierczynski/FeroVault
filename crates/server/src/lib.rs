@@ -79,14 +79,49 @@ pub async fn run(
     if start && let Err(e) = server.start_proxy().await {
         tracing::error!(error = %e, "the proxy did not start; start it through the API");
     }
+    let watch = tokio::spawn(watch_space(server.clone()));
     tracing::info!(addr = %api_addr, "admin API listening");
     axum::serve(listener, http::router(server.clone()))
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(|e| Error::Io(PathBuf::from("admin API"), e))?;
+    watch.abort();
     server.stop_proxy().await;
     tracing::info!("server stopped");
     Ok(())
+}
+
+/// Look at the free space every few seconds and say in the log when the
+/// reserve stops recording and when recording starts again. (Alerts to the
+/// rule file's sinks come with step 2h2.)
+async fn watch_space(server: std::sync::Arc<Server>) {
+    let mut was = true;
+    loop {
+        let s = server.clone();
+        let r = tokio::task::spawn_blocking(move || s.store().space()).await;
+        match r {
+            Ok(Ok(sp)) if sp.recording != was => {
+                was = sp.recording;
+                if was {
+                    tracing::info!(
+                        free = sp.free,
+                        reserve = sp.reserve,
+                        "recording starts again: the volume has room"
+                    );
+                } else {
+                    tracing::error!(
+                        free = sp.free,
+                        reserve = sp.reserve,
+                        "recording stopped: the volume is down to its free-space reserve; \
+                         pages still load but are not kept. Free space, or lower [store] reserve"
+                    );
+                }
+            }
+            Ok(Err(e)) => tracing::warn!(error = %e, "cannot read the free space"),
+            _ => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
 }
 
 /// Completes on Ctrl-C, or on SIGTERM on Unix. The handlers are set up

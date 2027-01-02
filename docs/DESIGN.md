@@ -365,6 +365,8 @@ The console always shows the second number before you delete.
 
 Thinning keeps, for example, every capture for 7 days, one a day for a month, then one a month.
 
+**Free-space reserve.** The server config's `[store] reserve` is a size (`"20GB"`), a share of the data folder's volume (`"5%"`, the default) or `"off"`. The store refuses a new blob or capture when writing it would leave less free space than that, counting what is available to an ordinary user. It also refuses a long body that is being streamed to disk, as soon as the next piece would cross the line. The proxy then passes pages on without recording them, so browsing goes on. The server log says when recording stops and when it starts again. Reading, replay, deleting, cleanup and gc go on; gc is what makes room. Recording starts again by itself once the volume has the reserve plus a twentieth of it free, so it does not flap at the edge. The status shows free space, the reserve and whether recording runs. The store looks at the volume at most once a second, counting its own writes in between, so another program filling the volume is seen within a second. Sending this as an alert through the rule file's sinks comes with the server's alert dispatch (PLAN 2h2).
+
 ### Cleanup
 
 Cleanup removes failed captures first, then unchanged duplicates, then captures past their retention, then the least recently viewed. The first and latest capture of a page are kept until everything else is gone. If only those and pinned items remain, recording pauses and an alert is sent.
@@ -466,6 +468,9 @@ mode = "live"
 
 [api]
 listen = "127.0.0.1:8737"
+
+[store]
+reserve = "5%"
 ```
 
 `ferovault-server service install` writes a default config if there is none, registers the service and starts it. `service uninstall`, `start`, `stop` and `status` do the rest; uninstalling keeps the config and the data.

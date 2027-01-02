@@ -256,6 +256,15 @@ impl RunningProxy {
         &self.shared.crawler_token
     }
 
+    /// Requests passed on without recording since the start, because the
+    /// store's free-space reserve stopped recording.
+    pub fn not_recorded_reserve(&self) -> u64 {
+        self.shared
+            .counters
+            .reserve
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Pages not written because their rule's criteria do not keep them.
     pub fn captures_rejected(&self) -> u64 {
         self.recorder.rejected()

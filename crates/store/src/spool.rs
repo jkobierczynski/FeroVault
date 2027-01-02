@@ -91,6 +91,10 @@ impl Spool {
 
     /// Append `data`.
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
+        if self.file.is_some() || self.mem.len() + data.len() > self.inner.opts.pack_threshold {
+            // Bytes that go to disk must fit above the reserve.
+            self.inner.space.room(&self.inner.root, data.len() as u64)?;
+        }
         self.hasher.update(data);
         self.len += data.len() as u64;
         if let Some((f, _)) = &mut self.file {
