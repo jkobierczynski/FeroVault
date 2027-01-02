@@ -80,6 +80,10 @@ pub struct Purpose<'a> {
     /// Instead of fetching: hand the proxy a file of this kind for the
     /// open capture of the URL (`PUT`, never sent upstream).
     pub attach: Option<(&'a str, &'a [u8])>,
+    /// A page marked through the admin API, or one of its files: the proxy
+    /// decrypts the host and records the exchange even when no rule covers
+    /// it.
+    pub mark: bool,
 }
 
 /// A response.
@@ -179,6 +183,7 @@ impl Fetcher {
             cookie: None,
             extra: &[],
             attach: Some((kind, data)),
+            mark: false,
         };
         Ok(self.get(url, p).await?.status)
     }
@@ -205,8 +210,19 @@ impl Fetcher {
         let mut tcp = TcpStream::connect(self.cfg.proxy).await?;
         let target = match url.scheme() {
             "https" => {
+                // A mark asks for this tunnel to be decrypted; the header
+                // goes only to the proxy.
+                let mark = if p.mark {
+                    format!(
+                        "{}: {} mark\r\n",
+                        ferovault_proxy::CRAWLER_HEADER,
+                        self.cfg.token
+                    )
+                } else {
+                    String::new()
+                };
                 tcp.write_all(
-                    format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n")
+                    format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n{mark}\r\n")
                         .as_bytes(),
                 )
                 .await?;
@@ -257,6 +273,7 @@ impl Fetcher {
         };
         let token = match (p.attach, p.record) {
             (Some((kind, _)), _) => format!("{} attach={kind}", self.cfg.token),
+            (None, true) if p.mark => format!("{} mark", self.cfg.token),
             (None, true) => self.cfg.token.clone(),
             (None, false) => format!("{} no-record", self.cfg.token),
         };

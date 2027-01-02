@@ -56,8 +56,11 @@ pub struct Recorded {
     pub logged_in: bool,
     /// The response is a challenge or block page.
     pub challenge: Option<&'static str>,
-    /// The rule that archives its URL.
-    pub rule: RuleId,
+    /// The rule that archives its URL; None for a marked exchange no rule
+    /// covers.
+    pub rule: Option<RuleId>,
+    /// Marked through the admin API: kept whatever the criteria say.
+    pub marked: bool,
 }
 
 struct Page {
@@ -207,6 +210,21 @@ impl Recorder {
     /// Wait (up to `wait`) for exchanges in progress, then write every
     /// open page.
     pub async fn flush(&self, wait: Duration) {
+        self.settle(wait).await;
+        let all = self.take(|_| true);
+        self.write(all).await;
+    }
+
+    /// Wait (up to `wait`) for exchanges in progress, then write the open
+    /// capture of `page_url` now, leaving the others open. Its id, if it
+    /// was written.
+    pub async fn write_page(&self, page_url: &str, wait: Duration) -> Option<CaptureId> {
+        self.settle(wait).await;
+        let page = self.take(|p| p.page_url == page_url);
+        self.write(page).await.into_iter().flatten().next()
+    }
+
+    async fn settle(&self, wait: Duration) {
         let deadline = tokio::time::Instant::now() + wait;
         while self.in_flight.load(Ordering::SeqCst) > 0 {
             let n = self.idle_notify.notified();
@@ -217,8 +235,6 @@ impl Recorder {
                 break;
             }
         }
-        let all = self.take(|_| true);
-        self.write(all).await;
     }
 
     fn take(&self, due: impl Fn(&Page) -> bool) -> Vec<Page> {
@@ -240,7 +256,9 @@ impl Recorder {
         out
     }
 
-    async fn write(&self, pages: Vec<Page>) {
+    /// Write pages; the id of each one written.
+    async fn write(&self, pages: Vec<Page>) -> Vec<Option<CaptureId>> {
+        let mut ids = Vec::new();
         for p in pages {
             let store = self.store.clone();
             let url = p.page_url.clone();
@@ -251,25 +269,30 @@ impl Recorder {
                 if let (Some(h), Some(id)) = (hook, id) {
                     h(&store, id);
                 }
-                Ok::<_, ferovault_store::Error>(id.is_some())
+                Ok::<_, ferovault_store::Error>(id)
             };
             match tokio::task::spawn_blocking(job).await {
-                Ok(Ok(true)) => {
+                Ok(Ok(Some(id))) => {
                     self.written.fetch_add(1, Ordering::SeqCst);
+                    ids.push(Some(id));
                 }
-                Ok(Ok(false)) => {
+                Ok(Ok(None)) => {
                     self.rejected.fetch_add(1, Ordering::SeqCst);
+                    ids.push(None);
                 }
                 Ok(Err(e)) => {
                     self.errors.fetch_add(1, Ordering::SeqCst);
                     tracing::error!(page = %url, error = %e, "capture not written");
+                    ids.push(None);
                 }
                 Err(e) => {
                     self.errors.fetch_add(1, Ordering::SeqCst);
                     tracing::error!(page = %url, error = %e, "capture writer failed");
+                    ids.push(None);
                 }
             }
         }
+        ids
     }
 }
 
@@ -281,8 +304,12 @@ fn header<'a>(e: &'a Recorded, name: &str) -> Option<&'a str> {
         .and_then(|h| std::str::from_utf8(h.value.as_bytes()).ok())
 }
 
-/// Check an exchange against its rule's criteria.
+/// Check an exchange against its rule's criteria. A marked exchange is
+/// kept: it was asked for by name.
 fn verdict(rules: &RuleSet, e: &Recorded, role: Role) -> Verdict {
+    let Some(rule) = e.rule.filter(|_| !e.marked) else {
+        return Verdict::Keep;
+    };
     let kept = match &e.response_body {
         Copied::Complete(k) => Some(k),
         _ => None,
@@ -318,7 +345,7 @@ fn verdict(rules: &RuleSet, e: &Recorded, role: Role) -> Verdict {
             content_language: header(e, "content-language"),
         }),
     };
-    rules.check(e.rule, &facts, role)
+    rules.check(rule, &facts, role)
 }
 
 /// Largest page decoded whole for criteria.
@@ -358,18 +385,22 @@ fn commit(
         return Ok(None);
     }
     let mut m = Manifest::new(&p.page_url, p.captured_at);
-    let rule = doc.map(|d| p.exchanges[d].rule).or_else(|| {
+    // The page decides the rule (none for a marked page no rule covers);
+    // without a page, the first exchange kept.
+    let decider = doc.map(|d| &p.exchanges[d]).or_else(|| {
         p.exchanges
             .iter()
             .zip(&verdicts)
             .find(|(_, v)| v.keeps())
-            .map(|(e, _)| e.rule)
+            .map(|(e, _)| e)
     });
-    let Some(rule) = rule else {
+    let Some(decider) = decider else {
         return Ok(None);
     };
-    m.rule = Some(rules.rule(rule).name.clone());
-    m.collection = rules.collection(rule).map(str::to_owned);
+    m.rule = decider.rule.map(|r| rules.rule(r).name.clone());
+    m.collection = decider
+        .rule
+        .and_then(|r| rules.collection(r).map(str::to_owned));
     m.private = p.exchanges.iter().any(|e| e.logged_in);
     // The final page decides: a challenge that was then solved is fine.
     m.failed = doc

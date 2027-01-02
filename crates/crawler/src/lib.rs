@@ -37,6 +37,7 @@ mod chromium;
 pub mod cron;
 mod fetch;
 mod links;
+pub mod mark;
 mod private;
 mod queue;
 pub mod robots;
@@ -821,6 +822,7 @@ impl Crawler {
             cookie: s.crawl.consent_cookie.as_deref(),
             extra: &extra,
             attach: None,
+            mark: false,
         };
         let r = match self.fetcher.get(url, p).await {
             Ok(r) => r,
@@ -996,6 +998,7 @@ pub(crate) async fn fetch_robots(fetcher: &Fetcher, url: &Url) -> Option<Robots>
         cookie: None,
         extra: &[],
         attach: None,
+        mark: false,
     };
     let token = fetcher.config().product_token().to_owned();
     for _ in 0..5 {

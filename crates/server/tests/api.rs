@@ -9,6 +9,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ferovault_store::{Exchange, Manifest, Store};
@@ -166,10 +168,18 @@ impl<'a> Api<'a> {
 
 /// `GET http://127.0.0.1:<site>/` through the proxy.
 fn through_proxy(proxy: SocketAddr, site: SocketAddr) -> Result<String, std::io::Error> {
+    through_proxy_path(proxy, site, "/")
+}
+
+fn through_proxy_path(
+    proxy: SocketAddr,
+    site: SocketAddr,
+    path: &str,
+) -> Result<String, std::io::Error> {
     let mut s = TcpStream::connect(proxy)?;
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
     s.write_all(
-        format!("GET http://{site}/ HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n")
+        format!("GET http://{site}{path} HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n")
             .as_bytes(),
     )?;
     let mut out = String::new();
@@ -479,6 +489,119 @@ fn captures_come_in_pages_and_go_to_the_trash() {
     );
     assert_eq!(api.call("GET", "/captures/999999", "").0, 404);
     assert_eq!(api.call("DELETE", "/captures/999999", "").0, 404);
+}
+
+/// Content type and body for a path.
+type Answer = Arc<dyn Fn(&str) -> (String, String) + Send + Sync>;
+
+/// Plain HTTP sites: a page on one, its stylesheet on another ("CDN").
+/// Each counts the requests it saw.
+fn page_and_cdn() -> (SocketAddr, SocketAddr, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let serve = |l: TcpListener, hits: Arc<AtomicUsize>, f: Answer| {
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split(' ').nth(1).unwrap_or("/").to_string();
+                let (ct, body) = f(&path);
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+    };
+    let cdn = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn_addr = cdn.local_addr().unwrap();
+    serve(
+        cdn,
+        hits.clone(),
+        Arc::new(|_| ("text/css".into(), "p{color:red}".into())),
+    );
+    let page = TcpListener::bind("127.0.0.1:0").unwrap();
+    let page_addr = page.local_addr().unwrap();
+    serve(
+        page,
+        hits.clone(),
+        Arc::new(move |_| {
+            (
+                "text/html".into(),
+                format!(
+                    "<html><head><link rel=stylesheet href=\"http://{cdn_addr}/s.css\"></head><body>marked page</body></html>"
+                ),
+            )
+        }),
+    );
+    (page_addr, cdn_addr, hits)
+}
+
+#[test]
+fn a_marked_page_is_recorded_without_a_rule_and_replays_offline() {
+    let w = world("");
+    let (page, cdn, hits) = page_and_cdn();
+    let _s = start(&w);
+    let api = Api::new(&w);
+    let url = format!("http://{page}/");
+    let body = format!(r#"{{"url":"{url}","private_network":true}}"#);
+
+    // Controls: private addresses need the flag; a stopped proxy or a mode
+    // that does not record refuse; so does a bad URL.
+    let (st, v) = api.call("POST", "/marks", &format!(r#"{{"url":"{url}"}}"#));
+    assert_eq!(st, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("private network"));
+    assert_eq!(
+        api.call(
+            "POST",
+            "/marks",
+            r#"{"url":"ftp://x/","private_network":true}"#
+        )
+        .0,
+        400
+    );
+    api.ok("POST", "/proxy/stop", "");
+    assert_eq!(api.call("POST", "/marks", &body).0, 409);
+    api.ok("POST", "/proxy/start", "");
+    api.ok("PUT", "/mode", r#"{"mode":"offline"}"#);
+    assert_eq!(api.call("POST", "/marks", &body).0, 409);
+    api.ok("PUT", "/mode", r#"{"mode":"live"}"#);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the controls fetched nothing"
+    );
+    assert_eq!(api.ok("GET", "/status", "")["store"]["captures"], 0);
+
+    let r = api.ok("POST", "/marks", &body);
+    assert_eq!(r["status"], 200);
+    assert_eq!(r["files"], 1, "{r}");
+    assert_eq!(r["capture"]["page_url"], url);
+    let id = r["capture"]["id"].as_i64().unwrap();
+    let list = api.ok("GET", "/captures", "");
+    assert_eq!(list["captures"][0]["id"], id);
+
+    // Offline: the page and the CDN file come from the archive.
+    api.ok("PUT", "/mode", r#"{"mode":"offline"}"#);
+    let seen = hits.load(Ordering::SeqCst);
+    assert_eq!(seen, 2);
+    let p = through_proxy(w.proxy, page).unwrap();
+    assert!(p.contains("marked page"), "{p}");
+    let c = through_proxy_path(w.proxy, cdn, "/s.css").unwrap();
+    assert!(c.ends_with("p{color:red}"), "{c}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        seen,
+        "nothing reached the sites offline"
+    );
+    // Control: a page that was not marked is not there.
+    let other = through_proxy_path(w.proxy, page, "/other").unwrap();
+    assert!(!other.contains("marked page"), "{other}");
 }
 
 #[test]

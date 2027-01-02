@@ -100,6 +100,7 @@ impl Sampler for HttpSampler {
             cookie: self.cookie.as_deref(),
             extra: &[],
             attach: None,
+            mark: false,
         };
         let r = self.rt.block_on(fetcher.get(&u, p));
         self.last.insert(origin, Instant::now());

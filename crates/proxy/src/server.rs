@@ -272,6 +272,18 @@ impl RunningProxy {
         self.recorder.flush(wait).await;
     }
 
+    /// Wait up to `wait` for exchanges still streaming, then write the open
+    /// capture of the page at `url` now, leaving other pages open. Its id,
+    /// if one was open and written.
+    pub async fn write_page(
+        &self,
+        url: &str,
+        wait: Duration,
+    ) -> Option<ferovault_store::CaptureId> {
+        let u = ferovault_urlnorm::canonical(url).ok()?;
+        self.recorder.write_page(u.as_str(), wait).await
+    }
+
     /// Stop accepting connections and write what was recorded.
     pub async fn shutdown(mut self) {
         if let Some(s) = self.stop.take() {

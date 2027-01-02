@@ -17,6 +17,7 @@
 //! | `GET /api/v1/captures/{id}` | | [`Capture`] |
 //! | `DELETE /api/v1/captures/{id}` | | [`Capture`] (now in the trash) |
 //! | `POST /api/v1/captures/{id}/restore` | | [`Capture`] |
+//! | `POST /api/v1/marks` | [`MarkRequest`] | [`MarkResult`] |
 //!
 //! Until pairing exists (step 1i), the API listens on loopback only and
 //! every request needs `Authorization: Bearer <token>`, with the token
@@ -126,6 +127,49 @@ pub struct CapturePage {
     /// Pass as `before` for the next page; absent on the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<i64>,
+}
+
+/// `POST /marks`: fetch a page now and record it with the files its HTML
+/// names, whether a rule covers it or not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkRequest {
+    /// The page, http or https.
+    pub url: String,
+    /// Allow the page and its files on private network addresses.
+    #[serde(default)]
+    pub private_network: bool,
+}
+
+/// What a mark did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkResult {
+    /// The capture written; absent when nothing was recorded (the page is
+    /// on the never-intercept or never-archive list, or a tracker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<Capture>,
+    /// The page's HTTP status.
+    pub status: u16,
+    /// Files fetched for the page.
+    pub files: u64,
+    /// Files that could not be fetched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<MarkFailure>,
+    /// Files on private network addresses, not fetched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private: Vec<String>,
+    /// Files past the limit per page, not fetched.
+    #[serde(default)]
+    pub skipped: u64,
+}
+
+/// A file a mark could not fetch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkFailure {
+    /// The file.
+    pub url: String,
+    /// Why.
+    pub error: String,
 }
 
 #[cfg(test)]

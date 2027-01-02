@@ -28,6 +28,9 @@ pub struct Server {
     config: Config,
     store: Store,
     leaves: Arc<LeafCache>,
+    /// The interception CA certificate, which the server's own fetches
+    /// (marks) trust.
+    ca_cert: rustls::pki_types::CertificateDer<'static>,
     proxy_config: ProxyConfig,
     proxy: tokio::sync::Mutex<Option<RunningProxy>>,
     mode: Mutex<Mode>,
@@ -52,6 +55,7 @@ impl Server {
             }
             r => r?,
         };
+        let ca_cert = ca.cert().der().clone();
         let leaves = Arc::new(LeafCache::new(Arc::new(ca), LeafOptions::default())?);
         let rules = match &config.rules {
             Some(p) if p.exists() => {
@@ -80,6 +84,7 @@ impl Server {
             config,
             store,
             leaves,
+            ca_cert,
             proxy_config,
             proxy: tokio::sync::Mutex::new(None),
             mode: Mutex::new(mode),
@@ -154,6 +159,24 @@ impl Server {
             mode: from_proxy(self.mode()),
             captures_written: p.map_or(0, RunningProxy::captures_written),
         }
+    }
+
+    /// What the server's own fetches need to go through the running
+    /// proxy: its address, the interception CA and the crawler token.
+    /// None while the proxy is stopped.
+    pub async fn fetch_config(&self) -> Option<ferovault_crawler::FetchConfig> {
+        let p = self.proxy.lock().await;
+        p.as_ref().map(|r| {
+            ferovault_crawler::FetchConfig::new(r.addr(), self.ca_cert.clone(), r.crawler_token())
+        })
+    }
+
+    /// Write the proxy's open capture of `url` now; its id.
+    pub async fn write_page(&self, url: &str) -> Option<ferovault_store::CaptureId> {
+        let p = self.proxy.lock().await;
+        p.as_ref()?
+            .write_page(url, std::time::Duration::from_secs(15))
+            .await
     }
 
     /// The current mode.
