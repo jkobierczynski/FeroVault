@@ -138,10 +138,14 @@ async fn status(State(s): State<Arc<Server>>) -> Reply<api::Status> {
     let proxy = s.proxy_status().await;
     let store = blocking(&s, |s| {
         let st = s.store().stats()?;
+        let sp = s.store().space()?;
         Ok(api::StoreStatus {
             captures: st.captures,
             stored_bytes: st.stored_bytes,
             trashed: s.store().trashed()?.len() as u64,
+            free_bytes: sp.free,
+            reserve_bytes: sp.reserve,
+            recording: sp.recording,
         })
     })
     .await?;

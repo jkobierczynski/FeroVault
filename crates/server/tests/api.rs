@@ -605,6 +605,37 @@ fn a_marked_page_is_recorded_without_a_rule_and_replays_offline() {
 }
 
 #[test]
+fn below_the_reserve_pages_load_but_are_not_kept() {
+    // A reserve larger than any disk: recording is stopped from the start.
+    let w = world("[store]\nreserve = \"1000TB\"");
+    let (page, _cdn, hits) = page_and_cdn();
+    let _s = start(&w);
+    let api = Api::new(&w);
+    let st = api.ok("GET", "/status", "")["store"].clone();
+    assert_eq!(st["recording"], false, "{st}");
+    assert_eq!(st["reserve_bytes"], 1_000_000_000_000_000_u64);
+    assert!(st["free_bytes"].as_u64().unwrap() > 0);
+    let url = format!("http://{page}/");
+    let r = api.ok(
+        "POST",
+        "/marks",
+        &format!(r#"{{"url":"{url}","private_network":true}}"#),
+    );
+    assert_eq!(r["status"], 200, "the page still loads");
+    assert!(r["capture"].is_null(), "{r}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let st = api.ok("GET", "/status", "");
+    assert_eq!(st["store"]["captures"], 0);
+    assert_eq!(st["proxy"]["not_recorded_reserve"], 2);
+    // Through the proxy as a browser would: the answer arrives.
+    assert!(
+        through_proxy(w.proxy, page)
+            .unwrap()
+            .contains("marked page")
+    );
+}
+
+#[test]
 fn a_second_server_on_the_same_data_is_refused() {
     let w = world("");
     let _s = start(&w);

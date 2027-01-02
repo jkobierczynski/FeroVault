@@ -71,6 +71,10 @@ pub struct ProxyStatus {
     pub mode: Mode,
     /// Captures written since the proxy last started.
     pub captures_written: u64,
+    /// Requests not recorded since the proxy last started, because the
+    /// free-space reserve stopped recording.
+    #[serde(default)]
+    pub not_recorded_reserve: u64,
 }
 
 /// Store figures.
@@ -82,6 +86,12 @@ pub struct StoreStatus {
     pub stored_bytes: u64,
     /// Captures in the trash.
     pub trashed: u64,
+    /// Available bytes on the store's volume.
+    pub free_bytes: u64,
+    /// The free-space reserve in bytes (0: off).
+    pub reserve_bytes: u64,
+    /// False while the reserve stops recording.
+    pub recording: bool,
 }
 
 /// A proxy mode (DESIGN, Proxy modes).

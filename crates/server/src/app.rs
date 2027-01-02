@@ -43,7 +43,12 @@ impl Server {
     /// CA (created on first start), the rules and the admin token.
     pub fn open(config: Config) -> Result<Arc<Self>> {
         private_dir(&config.data_dir)?;
-        let store = Store::open(config.data_dir.join("store")).map_err(|e| match e {
+        let reserve = config.store.reserve().map_err(Error::Config)?;
+        let opts = ferovault_store::StoreOptions {
+            reserve,
+            ..ferovault_store::StoreOptions::default()
+        };
+        let store = Store::open_with(config.data_dir.join("store"), opts).map_err(|e| match e {
             ferovault_store::Error::Locked(p) => Error::Locked(p),
             e => Error::Store(e),
         })?;
@@ -158,6 +163,7 @@ impl Server {
                 .to_string(),
             mode: from_proxy(self.mode()),
             captures_written: p.map_or(0, RunningProxy::captures_written),
+            not_recorded_reserve: p.map_or(0, RunningProxy::not_recorded_reserve),
         }
     }
 

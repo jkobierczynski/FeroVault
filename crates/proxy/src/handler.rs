@@ -40,6 +40,9 @@ pub struct Counters {
     /// Every attempt to reach a real server: upstream connections, tunnels
     /// and WebSocket upgrades passed on.
     pub upstream: Arc<AtomicU64>,
+    /// Requests passed on without recording, because the free-space
+    /// reserve stopped recording.
+    pub reserve: AtomicU64,
 }
 
 impl Counters {
@@ -415,9 +418,14 @@ impl Handler {
             && !self.no_record
             && self.shared.mode().records()
             && self.shared.config.may_mark(url);
-        let body = if rule.is_some() || marked {
+        let wanted = rule.is_some() || marked;
+        // The free-space reserve: the page still loads, it is not kept.
+        let body = if wanted && self.shared.store.recording() {
             self.record(&parts, body, url, rule)
         } else {
+            if wanted {
+                self.shared.counters.reserve.fetch_add(1, Ordering::Relaxed);
+            }
             body
         };
         Request::from_parts(parts, body).into()

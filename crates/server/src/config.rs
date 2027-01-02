@@ -25,6 +25,11 @@
 //! [api]
 //! # Loopback only until pairing exists (step 1i).
 //! listen = "127.0.0.1:8737"
+//!
+//! [store]
+//! # Free space to leave on the data folder's volume: recording stops
+//! # before the volume has less. A size ("20GB"), a share ("5%") or "off".
+//! reserve = "5%"
 //! ```
 
 use std::net::{IpAddr, SocketAddr};
@@ -63,6 +68,53 @@ pub struct Config {
     /// The admin API.
     #[serde(default)]
     pub api: ApiSection,
+    /// The store.
+    #[serde(default)]
+    pub store: StoreSection,
+}
+
+/// `[store]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreSection {
+    /// The free-space reserve: a size, a share of the volume, or "off".
+    #[serde(default = "default_reserve")]
+    pub reserve: String,
+}
+
+impl Default for StoreSection {
+    fn default() -> Self {
+        Self {
+            reserve: default_reserve(),
+        }
+    }
+}
+
+/// The default reserve.
+pub const DEFAULT_RESERVE: &str = "5%";
+
+fn default_reserve() -> String {
+    DEFAULT_RESERVE.into()
+}
+
+impl StoreSection {
+    /// The reserve, parsed.
+    pub fn reserve(&self) -> Result<ferovault_store::space::Reserve, String> {
+        use ferovault_store::space::Reserve;
+        let t = self.reserve.trim();
+        if t.eq_ignore_ascii_case("off") {
+            return Ok(Reserve::Off);
+        }
+        if let Some(p) = t.strip_suffix('%') {
+            return match p.trim().parse::<f64>() {
+                Ok(p) if (0.0..=50.0).contains(&p) => Ok(Reserve::Percent(p)),
+                _ => Err(format!("store.reserve {t:?}: a share must be 0% to 50%")),
+            };
+        }
+        t.parse::<ferovault_rules::units::Size>()
+            .map(|s| Reserve::Bytes(s.0))
+            .map_err(|e| format!("store.reserve: {e}, a share such as \"5%\", or \"off\""))
+    }
 }
 
 /// `[proxy]`.
@@ -229,6 +281,7 @@ impl Places {
             log_file: None,
             proxy: ProxySection::default(),
             api: ApiSection::default(),
+            store: StoreSection::default(),
         }
     }
 }
@@ -281,6 +334,9 @@ impl Config {
                  proxy on a public address is found and abused quickly",
                 self.proxy.listen
             ));
+        }
+        if let Err(e) = self.store.reserve() {
+            p.push(e);
         }
         if self.proxy.listen == self.api.listen {
             p.push("proxy.listen and api.listen are the same address".into());
@@ -417,6 +473,17 @@ mod tests {
                 .contains("absolute")
         );
         assert!(Config::parse(&format!("{}nope = 1\n", base())).is_err());
+        for (r, ok) in [
+            ("5%", true),
+            ("20GB", true),
+            ("512MiB", true),
+            ("off", true),
+            ("60%", false),
+            ("lots", false),
+        ] {
+            let c = Config::parse(&format!("{}[store]\nreserve = '{r}'\n", base()));
+            assert_eq!(c.is_ok(), ok, "{r}: {c:?}");
+        }
         assert!(Config::parse(&format!("{}[proxy]\nmode = 'time-travel'\n", base())).is_err());
         // Control: a private LAN proxy address is allowed.
         let lan = format!("{}[proxy]\nlisten = '192.168.1.5:8080'\n", base());
