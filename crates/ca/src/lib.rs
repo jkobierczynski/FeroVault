@@ -18,6 +18,7 @@
 //!
 //! All certificates use ECDSA P-256 with SHA-256.
 
+pub mod admin;
 mod authority;
 mod error;
 mod files;

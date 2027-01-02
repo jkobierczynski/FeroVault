@@ -18,10 +18,28 @@
 //! | `DELETE /api/v1/captures/{id}` | | [`Capture`] (now in the trash) |
 //! | `POST /api/v1/captures/{id}/restore` | | [`Capture`] |
 //! | `POST /api/v1/marks` | [`MarkRequest`] | [`MarkResult`] |
+//! | `GET /api/v1/devices` | | [`Vec<Device>`] |
+//! | `POST /api/v1/devices/pairing` | [`PairingRequest`] | [`PairingCode`] |
+//! | `DELETE /api/v1/devices/pairing` | | |
+//! | `POST /api/v1/devices/{id}/revoke` | | [`Device`] |
+//! | `GET /api/v1/audit?before=&limit=` | | [`AuditPage`] |
+//! | `POST /api/v1/pair/start` | [`PairStart`] | [`PairStarted`] |
+//! | `POST /api/v1/pair/finish` | [`PairFinish`] | [`Paired`] |
 //!
-//! Until pairing exists (step 1i), the API listens on loopback only and
-//! every request needs `Authorization: Bearer <token>`, with the token
-//! from the server's [`TOKEN_FILE`] in its data folder.
+//! The API has two doors.
+//!
+//! - **Local.** Plain HTTP on a loopback address. Every request needs
+//!   an `Authorization` header, `Bearer` and the token from the server's
+//!   [`TOKEN_FILE`] in its data folder, and acts as an administrator. This
+//!   door always works, even when every paired device is lost.
+//! - **Remote** (`[api] remote` in the server config). HTTPS on a private
+//!   address, with a certificate from the server's admin CA. A paired
+//!   device shows its client certificate, or (the browser extension) sends
+//!   its device token as a bearer token from the extension's own origin.
+//!   The two `pair` paths need neither: they are how a device gets its
+//!   certificate or token, with a one-time code (`ferovault_pairing`).
+//!
+//! Each path needs a [`Role`]; see the server's role table.
 
 use serde::{Deserialize, Serialize};
 
@@ -180,6 +198,175 @@ pub struct MarkFailure {
     pub url: String,
     /// Why.
     pub error: String,
+}
+
+/// What a device may do. Each role may do everything the one before it may.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Role {
+    /// Read status and captures.
+    Viewer,
+    /// Also mark pages and set the mode; the browser extension's role. It
+    /// cannot delete or change limits.
+    Archiver,
+    /// Everything: delete, start and stop the proxy, devices, the audit log.
+    Admin,
+}
+
+/// How a device proves who it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeviceKind {
+    /// A TLS client certificate from the admin CA.
+    Certificate,
+    /// A bearer token, accepted only from the browser extension origin it
+    /// paired from.
+    Token,
+}
+
+/// A paired device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    /// The device's id.
+    pub id: String,
+    /// A name for people.
+    pub name: String,
+    /// What it may do.
+    pub role: Role,
+    /// How it proves who it is.
+    pub kind: DeviceKind,
+    /// For a token device, the extension origin it must send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// When it paired (ms since 1970).
+    pub paired_at: i64,
+    /// When it was revoked (ms since 1970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+}
+
+/// `POST /devices/pairing`: make a one-time code for a new device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairingRequest {
+    /// The device's name.
+    pub name: String,
+    /// Its role.
+    pub role: Role,
+}
+
+/// A one-time pairing code. A new code replaces one not yet used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingCode {
+    /// The code to enter on the device: 8 digits.
+    pub code: String,
+    /// When it stops working (ms since 1970).
+    pub expires_at: i64,
+    /// Where the device connects (the remote door), if it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+}
+
+/// `POST /pair/start`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairStart {
+    /// The device's SPAKE2 message, hex.
+    pub msg: String,
+}
+
+/// The server's answer to [`PairStart`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairStarted {
+    /// Names this exchange in [`PairFinish`].
+    pub session: String,
+    /// The server's SPAKE2 message, hex.
+    pub msg: String,
+}
+
+/// `POST /pair/finish`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairFinish {
+    /// From [`PairStarted`].
+    pub session: String,
+    /// A certificate request (PEM) for a certificate device; absent for
+    /// a token device (the browser extension, which must send its Origin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csr: Option<String>,
+    /// The device's confirmation over [`PairFinish::confirmed`], hex.
+    pub confirm: String,
+}
+
+impl PairFinish {
+    /// The bytes the device's confirmation covers.
+    pub fn confirmed(session: &str, csr: Option<&str>) -> Vec<u8> {
+        format!("{session}\n{}", csr.unwrap_or("")).into_bytes()
+    }
+}
+
+/// The server's answer to [`PairFinish`]. Check [`Paired::confirm`]
+/// before trusting anything in it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Paired {
+    /// The new device.
+    pub device: Device,
+    /// The device certificate (PEM), for a certificate device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
+    /// The device token, for a token device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// The admin CA certificate (PEM): trust it for this server.
+    pub ca: String,
+    /// The server's confirmation over [`Paired::confirmed`], hex.
+    pub confirm: String,
+}
+
+impl Paired {
+    /// The bytes the server's confirmation covers.
+    pub fn confirmed(&self) -> Vec<u8> {
+        format!(
+            "{}\n{:?}\n{}\n{}\n{}",
+            self.device.id,
+            self.device.role,
+            self.certificate.as_deref().unwrap_or(""),
+            self.token.as_deref().unwrap_or(""),
+            self.ca
+        )
+        .into_bytes()
+    }
+}
+
+/// One line of the audit log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    /// Its number, counting from 1.
+    pub seq: u64,
+    /// When (ms since 1970).
+    pub at: i64,
+    /// The device's id, "local" for the local door, or "" when unknown.
+    pub device: String,
+    /// The device's name.
+    pub name: String,
+    /// What was done, for example "DELETE /api/v1/captures/7", "paired" or
+    /// "refused: revoked".
+    pub action: String,
+    /// The HTTP status of the answer.
+    pub status: u16,
+    /// More, for some actions (the new device when pairing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// `GET /audit`: newest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditPage {
+    /// The entries.
+    pub entries: Vec<AuditEntry>,
+    /// Pass as `before` for the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<u64>,
 }
 
 #[cfg(test)]

@@ -449,11 +449,31 @@ An intercepting proxy that stores browsing data is a high-value target, so the d
 
 For a server on the public internet, reach both ports through WireGuard or another VPN. The proxy refuses to listen on a public address without authentication, because an open proxy is found and abused quickly.
 
-Until pairing exists, the admin API is plain HTTP on a loopback address only, and every request needs the local admin token: a random secret in the file `admin.token` in the data folder. Whoever can read the data folder (the service account, root, an administrator) can use the API. A web page cannot: the API refuses requests with an `Origin` header and requests whose `Host` is not its own loopback address, which stops DNS rebinding. HTTPS with a key per device replaces this with pairing.
+The admin API has two doors.
+
+- **Local door.** Plain HTTP on a loopback address (`[api] listen`). Every request needs the local admin token: a random secret in the file `admin.token` in the data folder. Whoever can read the data folder (the service account, root, an administrator) is an administrator here. A web page is not: the door refuses requests with an `Origin` header and requests whose `Host` is not its own loopback address, which stops DNS rebinding. This is the recovery path.
+- **Remote door.** HTTPS on a loopback or private address (`[api] remote`; off when absent), for paired devices. Its certificate comes from a second CA, the admin CA (`<data>/admin/ca/`, its secret `admin-ca.secret` next to the CA secret). The admin CA signs nothing else but device certificates; no browser trusts it.
+
+**How pairing works.**
+
+1. An administrator asks for a code (console, CLI, or the local door). The code is 8 digits, works for 10 minutes and once. A new code replaces one not yet used.
+2. The device connects to the remote door. It does not trust the certificate yet, so it notes its SHA-256.
+3. Device and server run SPAKE2 on the code. The code never crosses the network, and someone listening learns nothing to test guesses against.
+4. The device confirms with a MAC over the certificate it saw and its request. A machine in the middle that ends TLS itself shows another certificate, so the server refuses. Three wrong confirmations end the code: an attacker gets three guesses out of 100 million.
+5. The server answers with the device's credential, the admin CA certificate and its own MAC, which the device checks before it trusts any of it.
+
+A console or the CLI sends a certificate request and gets a client certificate; its key never leaves the device. A browser cannot show a client certificate without asking the user to pick one, so the extension gets a device token instead. The token works only with the `Origin` of the extension that paired (`chrome-extension://…`, `moz-extension://…`); a web page cannot pair as a token device. The server keeps only SHA-256 hashes of certificates and tokens, in `devices.json`.
+
+**Roles.** A viewer reads the status and captures. An archiver may also mark pages and set the mode. An administrator may do everything else: delete, start and stop the proxy, pair and revoke devices, read the audit log. A path not in the role table needs an administrator.
+
+**Revocation.** Revoking a device takes effect at its next request, also on a connection already open: the device is looked up on every request.
+
+**Audit log.** `audit.jsonl` in the data folder: every request that changes something, every refusal, and every pairing, with the device, the time and the answer's status. It is flushed to disk before the answer goes out.
+
 
 ### Server config and service
 
-The server reads one TOML config file. Its checks refuse an admin API address that is not loopback, a proxy address that is not loopback or private (RFC 1918, shared, link-local, IPv6 unique-local; `0.0.0.0` means every interface and is refused), and a CA secret inside the data folder.
+The server reads one TOML config file. Its checks refuse a local door (`api.listen`) that is not loopback, a remote door (`api.remote`) or proxy address that is not loopback or private (RFC 1918, shared, link-local, IPv6 unique-local; `0.0.0.0` means every interface and is refused), and a CA secret inside the data folder.
 
 ```toml
 data_dir = "/var/lib/ferovault"
@@ -468,6 +488,7 @@ mode = "live"
 
 [api]
 listen = "127.0.0.1:8737"
+remote = "192.168.1.10:8738"
 
 [store]
 reserve = "5%"

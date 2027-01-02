@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/store", "crates/urlnorm", "crates/rules", "crates/proxy", "crates/ca", "crates/crawler", "crates/compare", "crates/api", "crates/client", "crates/server", "crates/cli", "crates/console"]
+members = ["crates/store", "crates/urlnorm", "crates/rules", "crates/proxy", "crates/ca", "crates/crawler", "crates/compare", "crates/api", "crates/pairing", "crates/client", "crates/server", "crates/cli", "crates/console"]
 exclude = ["spike", "fuzz", "vendor"]
 
 [workspace.package]

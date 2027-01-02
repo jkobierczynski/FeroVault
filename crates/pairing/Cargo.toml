@@ -1,0 +1,20 @@
+[package]
+name = "ferovault-pairing"
+description = "FeroVault device pairing: SPAKE2 with a short code, bound to the server's TLS certificate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Pure Rust, no system crypto, so the same code can run in the extension
+# (as WebAssembly) later.
+spake2 = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
