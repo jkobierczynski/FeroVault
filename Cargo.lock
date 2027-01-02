@@ -783,11 +783,17 @@ dependencies = [
 name = "ferovault"
 version = "0.0.0"
 dependencies = [
+ "ferovault-api",
+ "ferovault-client",
  "ferovault-compare",
  "ferovault-rules",
+ "ferovault-server",
  "ferovault-store",
+ "serde",
+ "serde_json",
  "tempfile",
  "time",
+ "tokio",
 ]
 
 [[package]]
@@ -818,6 +824,15 @@ dependencies = [
 [[package]]
 name = "ferovault-client"
 version = "0.0.0"
+dependencies = [
+ "ferovault-api",
+ "ferovault-ca",
+ "ferovault-pairing",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "ferovault-compare"

@@ -52,6 +52,29 @@ pub const PREFIX: &str = "/api/v1";
 /// The file in the server's data folder that holds the local admin token.
 pub const TOKEN_FILE: &str = "admin.token";
 
+/// Every method and path of this version, as the server routes them
+/// (`{id}` stands for a path parameter). Tests check that the server
+/// routes each one and that the command-line tool calls each one.
+pub const ENDPOINTS: &[(&str, &str)] = &[
+    ("GET", "/status"),
+    ("POST", "/proxy/start"),
+    ("POST", "/proxy/stop"),
+    ("GET", "/mode"),
+    ("PUT", "/mode"),
+    ("GET", "/captures"),
+    ("GET", "/captures/{id}"),
+    ("DELETE", "/captures/{id}"),
+    ("POST", "/captures/{id}/restore"),
+    ("POST", "/marks"),
+    ("GET", "/devices"),
+    ("POST", "/devices/pairing"),
+    ("DELETE", "/devices/pairing"),
+    ("POST", "/devices/{id}/revoke"),
+    ("GET", "/audit"),
+    ("POST", "/pair/start"),
+    ("POST", "/pair/finish"),
+];
+
 /// The most captures one page of a list holds.
 pub const MAX_PAGE: usize = 1000;
 
@@ -372,6 +395,28 @@ pub struct AuditPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_endpoint_list_matches_the_table_above() {
+        let src = include_str!("lib.rs");
+        let mut table: Vec<(String, String)> = src
+            .lines()
+            .filter_map(|l| l.strip_prefix("//! | `"))
+            .filter_map(|l| l.split('`').next())
+            .filter_map(|l| {
+                let (m, p) = l.split_once(' ')?;
+                let p = p.split('?').next()?.strip_prefix(PREFIX)?;
+                Some((m.to_string(), p.to_string()))
+            })
+            .collect();
+        let mut list: Vec<(String, String)> = ENDPOINTS
+            .iter()
+            .map(|(m, p)| (m.to_string(), p.to_string()))
+            .collect();
+        table.sort();
+        list.sort();
+        assert_eq!(table, list);
+    }
 
     #[test]
     fn modes_as_json() {

@@ -470,6 +470,8 @@ A console or the CLI sends a certificate request and gets a client certificate; 
 
 **Audit log.** `audit.jsonl` in the data folder: every request that changes something, every refusal, and every pairing, with the device, the time and the answer's status. It is flushed to disk before the answer goes out.
 
+**Command line.** `ferovault` uses the same API. After `ferovault pair SERVER CODE` it keeps the device's profile (server, admin CA, certificate and key) in the user's config folder and talks to the remote door. On the server's own machine, `--local` uses the local door with the admin token instead. `ferovault local …` works without the API, on the data folder, while the server is stopped: list and revoke devices, read the audit log, and make a new admin token. It opens the store first, so it refuses while the server runs.
+
 
 ### Server config and service
 

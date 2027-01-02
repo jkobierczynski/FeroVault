@@ -12,7 +12,39 @@
 //! ferovault compare images OLD.png NEW.png [--highlight OUT.png]
 //! ferovault cleanup preview --rules FILE --store DIR
 //! ferovault cleanup apply --rules FILE --store DIR
+//!
+//! ferovault status
+//! ferovault proxy start|stop
+//! ferovault mode [live|live-with-fallback|archive-first|offline]
+//! ferovault mode time-travel TIME
+//! ferovault list [--prefix URL] [--limit N] [--before ID] [--all]
+//! ferovault show ID
+//! ferovault delete ID
+//! ferovault restore ID
+//! ferovault mark URL [--private-network]
+//! ferovault pair SERVER CODE
+//! ferovault devices
+//! ferovault devices code NAME viewer|archiver|admin
+//! ferovault devices cancel
+//! ferovault devices revoke ID
+//! ferovault audit [--limit N] [--before SEQ]
+//!
+//! ferovault local status|devices|audit|new-token
+//! ferovault local revoke ID
 //! ```
+//!
+//! The commands in the second group go through the server's admin API.
+//! By default they use this device's profile (written by `pair`) and the
+//! remote door. With `--local` they use the local door and the admin token
+//! from the server's data folder; that needs read access to it, so it is
+//! for the server's own machine. `--config FILE` names the server config
+//! (default: the user's, then the system's). `--profile DIR` names another
+//! profile folder. `--json` prints the API's answer as JSON.
+//!
+//! `local` commands work without the API, on the data folder, while the
+//! server is stopped: the device list, revoking a device, the audit log,
+//! and a new admin token. They are the way back in when every paired
+//! device is lost and the local door is not reachable.
 //!
 //! `rules dry-run` lists the URLs already in the store (opened read-only
 //! by path; the server must not hold it) that the rule covers, with the
@@ -30,6 +62,8 @@
 //! then reclaims the space.
 
 mod cleanup;
+mod local;
+mod remote;
 
 use std::process::ExitCode;
 
@@ -46,11 +80,29 @@ const USAGE: &str = "usage:
   ferovault compare site PREFIX OLD_FROM..OLD_TO NEW_FROM..NEW_TO --store DIR
   ferovault compare images OLD.png NEW.png [--highlight OUT.png]
   ferovault cleanup preview --rules FILE --store DIR
-  ferovault cleanup apply --rules FILE --store DIR";
+  ferovault cleanup apply --rules FILE --store DIR
+  ferovault [--local] [--config FILE] [--profile DIR] [--json] COMMAND
+    status | proxy start|stop | mode [MODE | time-travel TIME]
+    list [--prefix URL] [--limit N] [--before ID] [--all] | show ID
+    delete ID | restore ID | mark URL [--private-network]
+    pair SERVER CODE | devices | devices code NAME ROLE
+    devices cancel | devices revoke ID | audit [--limit N] [--before SEQ]
+  ferovault [--config FILE] local status|devices|audit|new-token
+  ferovault [--config FILE] local revoke ID";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let g = match remote::Global::take(&mut args) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(r) = remote::run(&g, &a).or_else(|| local::run(&g, &a)) {
+        return done(r);
+    }
     match a.as_slice() {
         ["--version" | "-V"] => {
             println!("{NAME} {}", env!("CARGO_PKG_VERSION"));

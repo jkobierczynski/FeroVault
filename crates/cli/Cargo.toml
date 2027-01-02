@@ -13,10 +13,16 @@ publish = false
 workspace = true
 
 [dependencies]
+ferovault-api = { path = "../api" }
+ferovault-client = { path = "../client" }
+ferovault-server = { path = "../server" }
+serde_json = "1"
+serde = "1"
 ferovault-compare = { path = "../compare" }
 ferovault-rules = { path = "../rules" }
 ferovault-store = { path = "../store" }
-time = { version = "0.3", features = ["parsing"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 tempfile = "3"
