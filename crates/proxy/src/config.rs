@@ -110,6 +110,21 @@ impl ProxyConfig {
         self.rules.may_archive_site(&site)
     }
 
+    /// Whether a marked page (or one of its files) at `url` may be
+    /// recorded without a rule: not a tracker, and neither on the
+    /// never-intercept list nor never archived.
+    pub fn may_mark(&self, url: &CanonicalUrl) -> bool {
+        if self.trackers.contains(url.host()) {
+            return false;
+        }
+        let n = url.normalised(&self.params);
+        !self.never_intercept.iter().any(|p| p.may_match_site(&n))
+            && !matches!(
+                self.rules.decide_normalised(&n),
+                ferovault_rules::Decision::NeverArchive { .. }
+            )
+    }
+
     /// Whether `site` is on the never-intercept list.
     pub fn is_never_intercepted(&self, site: &CanonicalUrl) -> bool {
         self.never_intercept.iter().any(|p| p.may_match_site(site))

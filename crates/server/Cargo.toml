@@ -14,9 +14,11 @@ workspace = true
 
 [dependencies]
 aws-lc-rs = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 ferovault-api = { path = "../api" }
 ferovault-ca = { path = "../ca" }
+ferovault-crawler = { path = "../crawler" }
 ferovault-proxy = { path = "../proxy" }
 ferovault-rules = { path = "../rules" }
 ferovault-store = { path = "../store" }

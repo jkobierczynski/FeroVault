@@ -69,7 +69,8 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/mode", get(mode_get).put(mode_put))
         .route("/captures", get(captures))
         .route("/captures/{id}", get(capture).delete(trash))
-        .route("/captures/{id}/restore", post(restore));
+        .route("/captures/{id}/restore", post(restore))
+        .route("/marks", post(mark));
     Router::new()
         .nest(api::PREFIX, v1)
         .fallback(|| async { ApiErr(StatusCode::NOT_FOUND, "no such API path".into()) })
@@ -253,6 +254,69 @@ async fn restore(State(s): State<Arc<Server>>, Path(id): Path<i64>) -> Reply<api
         Ok(Json(describe(s, c, Some(None))?))
     })
     .await
+}
+
+async fn mark(
+    State(s): State<Arc<Server>>,
+    body: Result<Json<api::MarkRequest>, axum::extract::rejection::JsonRejection>,
+) -> Reply<api::MarkResult> {
+    use ferovault_crawler::mark::{MarkError, MarkOptions};
+    let Json(m) = body.map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e.body_text()))?;
+    let Some(cfg) = s.fetch_config().await else {
+        return Err(ApiErr(
+            StatusCode::CONFLICT,
+            "the proxy is stopped; start it to mark a page".into(),
+        ));
+    };
+    if !s.mode().records() {
+        return Err(ApiErr(
+            StatusCode::CONFLICT,
+            format!(
+                "the proxy is in {:?} mode, which does not fetch or record",
+                crate::app::from_proxy(s.mode())
+            ),
+        ));
+    }
+    let fetcher = ferovault_crawler::Fetcher::new(cfg)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let o = MarkOptions {
+        private_network: m.private_network,
+    };
+    let r = ferovault_crawler::mark::mark(&fetcher, &m.url, o)
+        .await
+        .map_err(|e| match e {
+            MarkError::Url(_) | MarkError::Private(_) => {
+                ApiErr(StatusCode::BAD_REQUEST, e.to_string())
+            }
+            MarkError::Fetch(e) => ApiErr(
+                StatusCode::BAD_GATEWAY,
+                format!("could not fetch {}: {e}", m.url),
+            ),
+        })?;
+    let id = s.write_page(&m.url).await;
+    tracing::info!(url = %m.url, capture = ?id, files = r.files, "page marked through the API");
+    let capture = match id {
+        Some(id) => Some(
+            blocking(&s, move |s| {
+                let c = s.store().capture(id)?;
+                describe(s, c, Some(None))
+            })
+            .await?,
+        ),
+        None => None,
+    };
+    Ok(Json(api::MarkResult {
+        capture,
+        status: r.status,
+        files: r.files,
+        failed: r
+            .failed
+            .into_iter()
+            .map(|(url, error)| api::MarkFailure { url, error })
+            .collect(),
+        private: r.private,
+        skipped: r.skipped,
+    }))
 }
 
 fn now_ms() -> i64 {

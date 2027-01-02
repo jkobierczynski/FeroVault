@@ -347,6 +347,7 @@ async fn attaching_needs_the_crawler_token() {
         cookie: None,
         extra: &[],
         attach: None,
+        mark: false,
     };
     assert_eq!(right.get(&url, p).await.unwrap().status, 200);
     // The test site answers every method with the page.

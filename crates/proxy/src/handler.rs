@@ -95,6 +95,9 @@ pub(crate) struct Handler {
     fallback: Option<Arc<Fallback>>,
     /// The crawler asked for this request not to be recorded.
     no_record: bool,
+    /// The crawler asked for this request to be recorded even without a
+    /// rule: a page marked through the admin API, and its files.
+    mark: bool,
     /// The request came from the crawler.
     crawler: bool,
 }
@@ -116,7 +119,11 @@ struct Pending {
     referer: Option<String>,
     content_type: Option<String>,
     body: Option<oneshot::Receiver<Copied>>,
-    rule: RuleId,
+    /// The rule that archives the URL; None for a marked request no rule
+    /// covers.
+    rule: Option<RuleId>,
+    /// Marked: kept whatever the rule's criteria say.
+    marked: bool,
     /// Sent by the crawler (with its token).
     crawler: bool,
 }
@@ -129,14 +136,20 @@ impl Handler {
             pending: None,
             fallback: None,
             no_record: false,
+            mark: false,
             crawler: false,
         }
     }
 }
 
 /// The header the crawler sends: `<token>`, or `<token> no-record` for
-/// requests that must not be archived (robots.txt, dry-run samples). It is
-/// removed before the request goes anywhere. A wrong token is ignored.
+/// requests that must not be archived (robots.txt, dry-run samples), or
+/// `<token> mark` for a page marked through the admin API and its files:
+/// those are recorded even when no rule covers them. On a `CONNECT`,
+/// `<token> mark` has the host decrypted even when no rule covers it
+/// (never-intercept and tracker hosts still are not), for that connection
+/// only. It is removed before the request goes anywhere. A wrong token is
+/// ignored.
 pub const CRAWLER_HEADER: &str = "x-ferovault-crawler";
 
 /// Kinds of file the crawler may attach to a capture being recorded, with
@@ -147,24 +160,40 @@ pub const ATTACH_KINDS: [&str; 1] = ["screenshot"];
 /// Largest attached file.
 const MAX_ATTACH: usize = 64 << 20;
 
-/// Remove the crawler header. Returns (from the crawler, no-record, the
-/// kind of file to attach).
-fn take_crawler_header(h: &mut HeaderMap, token: &str) -> (bool, bool, Option<&'static str>) {
-    let (mut crawler, mut no_record, mut attach) = (false, false, None);
+/// What the crawler header says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CrawlerFlags {
+    /// The token was right.
+    crawler: bool,
+    no_record: bool,
+    mark: bool,
+    /// The kind of file to attach.
+    attach: Option<&'static str>,
+}
+
+fn crawler_flags(h: &HeaderMap, token: &str) -> CrawlerFlags {
+    let mut f = CrawlerFlags::default();
     for v in h.get_all(CRAWLER_HEADER) {
         let mut parts = v.to_str().unwrap_or("").split_ascii_whitespace();
         if parts.next() == Some(token) {
-            crawler = true;
+            f.crawler = true;
             for p in parts {
-                no_record |= p == "no-record";
+                f.no_record |= p == "no-record";
+                f.mark |= p == "mark";
                 if let Some(k) = p.strip_prefix("attach=") {
-                    attach = ATTACH_KINDS.iter().copied().find(|a| *a == k);
+                    f.attach = ATTACH_KINDS.iter().copied().find(|a| *a == k);
                 }
             }
         }
     }
+    f
+}
+
+/// Read and remove the crawler header.
+fn take_crawler_header(h: &mut HeaderMap, token: &str) -> CrawlerFlags {
+    let f = crawler_flags(h, token);
     h.remove(CRAWLER_HEADER);
-    (crawler, no_record, attach)
+    f
 }
 
 fn now_ms() -> i64 {
@@ -334,7 +363,7 @@ impl Handler {
         parts: &hudsucker::hyper::http::request::Parts,
         body: Body,
         url: &CanonicalUrl,
-        rule: RuleId,
+        rule: Option<RuleId>,
     ) -> Body {
         let (headers, logged_in) = strip::request_headers(&parts.headers);
         let referer = header_str(&parts.headers, "referer")
@@ -354,6 +383,7 @@ impl Handler {
             logged_in,
             is_document: is_document(&parts.method, &parts.headers),
             rule,
+            marked: self.mark,
             crawler: self.crawler,
             referer,
             content_type: header_str(&parts.headers, "content-type").map(str::to_owned),
@@ -381,9 +411,14 @@ impl Handler {
         } else {
             None
         };
-        let body = match rule {
-            Some(rule) => self.record(&parts, body, url, rule),
-            None => body,
+        let marked = self.mark
+            && !self.no_record
+            && self.shared.mode().records()
+            && self.shared.config.may_mark(url);
+        let body = if rule.is_some() || marked {
+            self.record(&parts, body, url, rule)
+        } else {
+            body
         };
         Request::from_parts(parts, body).into()
     }
@@ -399,9 +434,9 @@ impl HttpHandler for Handler {
         if req.method() == Method::CONNECT {
             return req.into();
         }
-        let attach;
-        (self.crawler, self.no_record, attach) =
-            take_crawler_header(req.headers_mut(), &self.shared.crawler_token);
+        let f = take_crawler_header(req.headers_mut(), &self.shared.crawler_token);
+        (self.crawler, self.no_record, self.mark) = (f.crawler, f.no_record, f.mark);
+        let attach = f.attach;
         let url = absolute_url(&req).and_then(|u| canonical(&u).ok());
         if let (Some(kind), Some(url)) = (attach, &url)
             && req.method() == Method::PUT
@@ -567,6 +602,7 @@ impl HttpHandler for Handler {
                 logged_in: p.logged_in || had_password,
                 challenge,
                 rule: p.rule,
+                marked: p.marked,
             });
         });
         Response::from_parts(parts, body)
@@ -594,7 +630,13 @@ impl HttpHandler for Handler {
         let s = &self.shared;
         let archived =
             canonical(&format!("https://{a}/")).is_ok_and(|u| s.index.has_host(&u.authority()));
-        s.config.intercepts(s.mode(), "https", a.as_str(), archived)
+        if s.config.intercepts(s.mode(), "https", a.as_str(), archived) {
+            return true;
+        }
+        // A marked page and its files: this connection only.
+        crawler_flags(req.headers(), &s.crawler_token).mark
+            && s.mode().records()
+            && canonical(&format!("https://{a}/")).is_ok_and(|u| s.config.may_mark(&u))
     }
 
     async fn should_intercept_tls(&mut self, _ctx: &HttpContext, _hello: ClientHello<'_>) -> bool {
