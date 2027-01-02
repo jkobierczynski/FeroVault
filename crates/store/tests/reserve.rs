@@ -22,7 +22,11 @@ fn du(p: &Path) -> u64 {
     let mut n = 0;
     if let Ok(rd) = std::fs::read_dir(p) {
         for e in rd.flatten() {
-            let m = e.metadata().unwrap();
+            // Not DirEntry::metadata: on Windows that is the directory
+            // listing's copy, which lags for a file still open for writing.
+            let Ok(m) = std::fs::metadata(e.path()) else {
+                continue;
+            };
             n += if m.is_dir() { du(&e.path()) } else { m.len() };
         }
     }
